@@ -12,7 +12,7 @@ Outside a Rex terminal, `rex` may not be on `PATH`. The app adds it inside its t
 
 ## Servers and config
 
-Each Rex server has its own config, actions, and workspaces. The action palette (`Cmd+O`) follows the focused pane's server. Install Prism on the server that owns the panes to be themed. See [Remote sessions](../README.md#remote-sessions) for forwarded picker timeouts.
+Each Rex server has its own config, actions, and workspaces. The [command palette](https://www.superlogical.com/rex/docs/reference/mac-actions#action-client-palette-toggle) (`Cmd+Shift+P` by default on macOS) follows the focused pane's server. Install Prism on the server that owns the panes to be themed. See [Remote sessions](../README.md#remote-sessions) for forwarded picker timeouts.
 
 Quitting the app does not stop the server. Stopping the server ends running sessions and their processes. Restored sessions can return with the same session and block IDs. A new server process has a new `instance_id`; the watcher uses it to detect restarts.
 
