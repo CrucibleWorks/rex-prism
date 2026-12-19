@@ -9,7 +9,7 @@
 On macOS, focus a pane, press **Cmd+Shift+P** to open the command palette, type `pane`, and pick a theme with **Pane: Set Theme…**.
 Use **Pane: Add Theme to Favorites** to star the pane's current theme, then pick that starred theme for a new pane.
 
-To give new splits a default theme, [set a session theme](#session-themes).
+For a theme shared across tabs, [set a session theme](#session-themes).
 
 Prism leaves Rex's global theme, sidebar, and tab icons alone. It is an independent community project, not affiliated with Superlogical.
 
@@ -68,7 +68,9 @@ rex do pane_theme theme=default
 
 ### Session themes
 
-Choose **Session: Set Theme…** to set the session theme and clear existing pane overrides. New splits inherit the session theme.
+Choose **Session: Set Theme…** to apply a theme to every terminal pane across the session's tabs and clear pane overrides. With the watcher running, new splits and tabs inherit the theme.
+
+![Purple Rain applied to two tabs and inherited by a third](docs/assets/session-themes.gif)
 
 ### Remote sessions
 
