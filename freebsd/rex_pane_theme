@@ -1,0 +1,21 @@
+#!/bin/sh
+# PROVIDE: rex_pane_theme
+# REQUIRE: LOGIN
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=rex_pane_theme
+rcvar=rex_pane_theme_enable
+load_rc_config "$name"
+: "${rex_pane_theme_enable:=NO}"
+
+# Manage the daemon supervisor, not the replaceable Rex watcher subprocess.
+command=/usr/sbin/daemon
+pidfile=/var/run/rex_pane_theme.pid
+command_args='-f -r -R 10 -P "$pidfile" -S -T "$name" /usr/local/libexec/rex-pane-theme-watch'
+
+# This service has no caller- or rc.conf-supplied launcher flags.
+rc_flags=
+rex_pane_theme_flags=
+run_rc_command "$1"

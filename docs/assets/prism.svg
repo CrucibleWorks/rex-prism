@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Prism for Rex</title>
+  <rect x="3" y="3" width="58" height="58" rx="13" fill="#161922"/>
+  <path d="M16 15H37L26 49H16a4 4 0 0 1-4-4V19a4 4 0 0 1 4-4Z" fill="#ffb783"/>
+  <path d="M42 15H48a4 4 0 0 1 4 4V45a4 4 0 0 1-4 4H31Z" fill="#96e3c4"/>
+  <path d="m18 23 5 4-5 4m8 0h3m12 6h5m-8 5h8" fill="none" stroke="#161922" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

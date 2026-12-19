@@ -1,0 +1,21 @@
+# Local tooling, environments, and filesystem metadata.
+.beads/
+.claude/
+.worktrees/
+.env
+.env.*
+.DS_Store
+
+# Backup files.
+*.bak
+*.bak-*
+
+# Per-machine theme stores and their migration copies (including legacy sidecars).
+pane-themes.d/
+pane-themes.d.*
+pane-themes.json
+pane-themes.json.*
+
+# Local third-party theme assets; do not ignore same-named paths elsewhere.
+/themes.json
+/ghostty-themes/

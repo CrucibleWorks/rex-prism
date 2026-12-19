@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.rex.pane-theme-watch</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@REX_BIN@</string>
+    <string>--autostart=false</string>
+    <string>do</string>
+    <string>--all</string>
+    <string>-e</string>
+    <string>package.path = "@HOME_LUA@/.config/rex/?.lua;" .. package.path; require('pane-theme').watch()</string>
+  </array>
+  <key>KeepAlive</key>
+  <dict>
+    <key>PathState</key>
+    <dict>
+      <key>@HOME@/Library/Application Support/rex/server.sock</key>
+      <true/>
+    </dict>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>@HOME@/Library/Logs/rex-pane-theme-watch.log</string>
+  <key>StandardErrorPath</key>
+  <string>@HOME@/Library/Logs/rex-pane-theme-watch.log</string>
+</dict>
+</plist>

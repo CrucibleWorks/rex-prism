@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  macos-offline:
+    name: macOS offline tests
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Fetch and verify Rex CLI 1.0.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(/usr/bin/uname -sm)" == 'Darwin arm64' ]] || { printf 'Expected a Darwin arm64 runner\n' >&2; exit 1; }
+          download=$(/usr/bin/mktemp -d "$RUNNER_TEMP/prism-ci-download-XXXXXX")
+          extracted=$(/usr/bin/mktemp -d "$RUNNER_TEMP/prism-ci-extracted-XXXXXX")
+          archive="$download/rex.zip"
+          /usr/bin/curl -q --fail --silent --show-error --location --max-redirs 3 \
+            --proto '=https' --proto-redir '=https' --tlsv1.2 --max-time 120 --output "$archive" \
+            'https://blob.superlogical.com/download/rex/stable/fd6318a2a8b1aeb29f554dc25d55aaaa8febbdb0/rex-darwin-arm64.zip'
+          digest=$(/usr/bin/shasum -a 256 < "$archive")
+          [[ "${digest%% *}" == '66ffcdd147bd639cdf863b9cce2a3241091cba13080577c12000475673bb5d9f' ]] \
+            || { printf 'Rex CLI ZIP SHA-256 mismatch\n' >&2; exit 1; }
+          # The pinned ZIP contains one regular file. Write only that member to a fixed path.
+          rex="$extracted/rex"
+          /usr/bin/unzip -p "$archive" rex > "$rex"
+          [[ "$(/usr/bin/lipo -archs "$rex")" == arm64 ]] || { printf 'Expected a Darwin arm64 Rex CLI\n' >&2; exit 1; }
+          /bin/chmod 700 "$rex"
+          printf 'PRISM_CI_REX=%s\n' "$rex" >> "$GITHUB_ENV"
+
+      - name: Require full offline coverage
+        shell: bash
+        run: TMPDIR="$RUNNER_TEMP" /bin/bash test/ci_offline.sh "$PRISM_CI_REX" 1.0.1
