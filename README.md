@@ -1,19 +1,27 @@
-<img src="docs/assets/prism.svg" width="48" height="48" alt="">
+<img align="left" src="docs/assets/prism.svg" width="40" height="40" alt="">
 
 # Prism for Rex
 
 **Give each Rex pane its own theme, or set one for the whole session.**
+
+[Pane demo](#pane-themes) · [Session demo](#session-themes) · [Install on macOS](#install-on-macos)
+
+Prism leaves Rex's global theme, sidebar, and tab icons alone. It is an independent community project, not affiliated with Superlogical.
+
+macOS is the primary platform. There is also an [experimental FreeBSD 14.3 profile](freebsd/README.md) for an existing self-managed personal Rex server already running as root. It is not a recommendation to run Rex as root.
+
+## Pane themes
 
 ![Setting pane themes and reusing a favorite](docs/assets/pane-themes-and-favorites.gif)
 
 On macOS, focus a pane, press **Cmd+Shift+P** to open the command palette, type `pane`, and pick a theme with **Pane: Set Theme…**.
 Use **Pane: Add Theme to Favorites** to star the pane's current theme, then pick that starred theme for a new pane.
 
-For a theme shared across tabs, [set a session theme](#session-themes).
+## Session themes
 
-Prism leaves Rex's global theme, sidebar, and tab icons alone. It is an independent community project, not affiliated with Superlogical.
+![Purple Rain applied to two tabs and inherited by a third](docs/assets/session-themes.gif)
 
-macOS is the primary platform. There is also an [experimental FreeBSD 14.3 profile](freebsd/README.md) for an existing self-managed personal Rex server already running as root. It is not a recommendation to run Rex as root.
+Choose **Session: Set Theme…** to apply a theme to every terminal pane across the session's tabs and clear pane overrides. With the watcher running, new splits and tabs inherit the theme.
 
 ## Install on macOS
 
@@ -65,12 +73,6 @@ The first four actions accept an explicit `theme` argument without opening a pic
 ```sh
 rex do pane_theme theme=default
 ```
-
-### Session themes
-
-Choose **Session: Set Theme…** to apply a theme to every terminal pane across the session's tabs and clear pane overrides. With the watcher running, new splits and tabs inherit the theme.
-
-![Purple Rain applied to two tabs and inherited by a third](docs/assets/session-themes.gif)
 
 ### Remote sessions
 
