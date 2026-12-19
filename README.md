@@ -4,7 +4,12 @@
 
 **Give each Rex pane its own theme, or set one for the whole session.**
 
-Use **Session: Set Theme…** to choose a dark theme for a work session, then **Pane: Set Theme…** to give your SSH pane a light theme so it stands out. New panes in that session automatically inherit the dark theme.
+![Setting pane themes and reusing a favorite](docs/assets/pane-themes-and-favorites.gif)
+
+On macOS, focus a pane, press **Cmd+Shift+P** to open the command palette, type `pane`, and pick a theme with **Pane: Set Theme…**.
+Use **Pane: Add Theme to Favorites** to star the pane's current theme, then pick that starred theme for a new pane.
+
+To give new splits a default theme, [set a session theme](#session-themes).
 
 Prism leaves Rex's global theme, sidebar, and tab icons alone. It is an independent community project, not affiliated with Superlogical.
 
@@ -41,7 +46,7 @@ Back up your Rex config, watcher configuration, and data, including `pane-themes
 
 ## Actions
 
-Open the Rex action palette and choose an action:
+Open the Rex command palette and choose an action:
 
 | Action | ID | What it does |
 | --- | --- | --- |
@@ -61,7 +66,13 @@ The first four actions accept an explicit `theme` argument without opening a pic
 rex do pane_theme theme=default
 ```
 
+### Session themes
+
+Choose **Session: Set Theme…** to set the session theme and clear existing pane overrides. New splits inherit the session theme.
+
 ### Remote sessions
+
+If you have several Rex apps connected to the same server, the picker can appear on another device. [Rex asks connected apps](https://www.superlogical.com/rex/docs/customize/custom-ui#which-apps-are-asked) and uses the first answer.
 
 Install Prism on the Rex server that owns the pane, not just on the Mac displaying it. Actions forward to that server, including watcher restart, because the pane's terminal device and saved state are on that machine. A forwarded picker can outlast the 10-second reply timeout while you are choosing. A timeout does not confirm whether the action ran. Dismiss any still-open picker and check the pane and its saved choice before sending another action. Use an explicit `theme` argument with a theme ID available on the owning server to avoid waiting for the remote picker; do not retry blindly.
 
