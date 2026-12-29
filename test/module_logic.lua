@@ -105,13 +105,18 @@ local function write_store(doc, dir)
   for map, sub in pairs(SUBDIR) do
     for k, v in pairs(doc[map] or {}) do write(dir .. "/" .. sub .. "/" .. enc(k), v .. "\n") end
   end
+  for session, tabs in pairs(doc.tabs or {}) do
+    real.exec({ "mkdir", "-p", dir .. "/tabs/" .. enc(session) })
+    for tab, v in pairs(tabs) do write(dir .. "/tabs/" .. enc(session) .. "/" .. enc(tab), v .. "\n") end
+  end
   for i, id in ipairs(doc.favorites or {}) do write(dir .. "/favorites/" .. enc(id), tostring(1000000 - i) .. "\n") end
   if doc.server_instance then write(dir .. "/server-instance", doc.server_instance .. "\n") end
   if doc.sources ~= nil then write(dir .. "/sources.json", real.encode(doc.sources) .. "\n") end
 end
 
 -- Reads the store folder back in the old JSON shape; favorites newest first (by the
--- stored time, ties by key), each with its raw time in favorite_times.
+-- stored time, ties by key), each with its raw time in favorite_times. tabs is always
+-- there: tabs[session label][tab label], a session with no entry left out.
 local function read_store(dir)
   dir = dir or DIR
   local d = {}
@@ -119,6 +124,13 @@ local function read_store(dir)
     for _, n in ipairs(ls(dir .. "/" .. sub)) do
       d[map] = d[map] or {}
       d[map][dec(n)] = trim(read_text(dir .. "/" .. sub .. "/" .. n))
+    end
+  end
+  d.tabs = {}
+  for _, s in ipairs(ls(dir .. "/tabs")) do
+    for _, n in ipairs(ls(dir .. "/tabs/" .. s)) do
+      d.tabs[dec(s)] = d.tabs[dec(s)] or {}
+      d.tabs[dec(s)][dec(n)] = trim(read_text(dir .. "/tabs/" .. s .. "/" .. n))
     end
   end
   local favs = {}
@@ -157,7 +169,7 @@ end
 
 local fake = {
   instance = "inst-1",
-  sessions = {},      -- { { session_id, label, blocks = { { block_id, creator_name } } } }
+  sessions = {},      -- { { session_id, label, blocks = { { block_id, creator_name } }, windows } } (see tabbed)
   list_blocks = {},   -- [session_id] = function(call number) -> result, err (replaces the table)
   fail_lists = {},    -- [session_id] = number of session.list_blocks calls still to fail
   fail_session_list = false,
@@ -169,6 +181,7 @@ local fake = {
   fail_rename = {},   -- [destination path] = number of os.rename calls onto it still to fail
   on_status = nil,    -- function() run inside server.status (an event dispatched meanwhile)
   on_view = nil,      -- function(session_id) run inside session.view
+  fail_ln = 0,        -- number of ln commands still to fail
   calls = {},         -- call counters
   writes = {},        -- { { path, data } }
   timers = {}, now = 0, seq = 0,
@@ -204,6 +217,27 @@ end
 local function count(name) fake.calls[name] = (fake.calls[name] or 0) + 1 return fake.calls[name] end
 local function find_session(id) for _, s in ipairs(fake.sessions) do if s.session_id == id then return s end end end
 
+-- A deep copy: a view is what the server held when it was asked, not a live table.
+local function copy(v)
+  if type(v) ~= "table" then return v end
+  local t = {}
+  for k, x in pairs(v) do t[k] = copy(x) end
+  return t
+end
+
+-- The blocks a listing of the session shows: those of its windows, then its blocks
+-- (all of them for a session without windows; for one with windows, the detached ones).
+local function listed_blocks(s)
+  local out = {}
+  for _, w in ipairs(type(s.windows) == "table" and s.windows or {}) do
+    for _, layer in ipairs(type(w) == "table" and type(w.layers) == "table" and w.layers or {}) do
+      for _, b in ipairs(type(layer) == "table" and type(layer.blocks) == "table" and layer.blocks or {}) do out[#out + 1] = b end
+    end
+  end
+  for _, b in ipairs(s.blocks or {}) do out[#out + 1] = b end
+  return out
+end
+
 rex.call = function(method, params)
   -- A call made by an action running as a coroutine (start_action) can yield, as a
   -- server call may in Rex: fake.yield_next makes the next session.list_blocks do so.
@@ -231,7 +265,7 @@ rex.call = function(method, params)
     if fake.list_blocks[id] then return fake.list_blocks[id](n) end
     local s = find_session(id)
     if not s then return nil, "code=not_found: no such session" end
-    return { blocks = s.blocks }
+    return { blocks = listed_blocks(s) }
   end
   return nil, "code=unknown_method: " .. tostring(method)
 end
@@ -245,7 +279,7 @@ rex.session = { view = function(p)
   end
   local s = find_session(id)
   if not s then return nil, "code=session_not_found: no such session" end
-  return { label = s.label }
+  return { label = s.label, windows = copy(s.windows) }
 end }
 rex.block = { call = function(creator, method, params)
   local id = params.block_id
@@ -268,6 +302,16 @@ rex.stop = function(code) error("rex.stop(" .. tostring(code) .. ")", 0) end
 rex.on = function(name, fn) fake.handlers[name] = fn end
 rex.action = function(def) fake.actions[def.name] = def end
 rex.ui = { pick = function(p) fake.picked = p.items return nil, fake.pick_why end }
+
+-- One-shot hooks: on_rename(from, to) is called before a rename and returns true to stay
+-- armed; before_ln and after_ln around an ln; after_remove[path] after an os.remove of it
+-- (also of a missing file).
+local hooks = { after_remove = {} }
+local function run_hook(name)
+  local h = hooks[name]
+  hooks[name] = nil
+  if h then h() end
+end
 
 -- A fake pid's tty for `ps`, and a recorded write for anything that writes to a fake
 -- tty (the module's tty writer gets the path, the pid and the data on stdin).
@@ -297,9 +341,18 @@ rex.exec = setmetatable({ start = real.exec.start, session = real.exec.session }
       return { ok = true, code = 0, stdout = "", stderr = "" }
     end
   end
+  if argv[1] == "ln" then
+    if fake.fail_ln > 0 then
+      fake.fail_ln = fake.fail_ln - 1
+      return { ok = false, code = 1, stdout = "", stderr = "ln: Operation not permitted\n" }
+    end
+    run_hook("before_ln")
+    local r = real.exec(argv, opts)
+    run_hook("after_ln")
+    return r
+  end
   return real.exec(argv, opts)
 end })
-local hooks = {} -- on_rename(from, to): called before a rename; it returns true to stay armed
 io.open = function(path, mode)
   if type(path) == "string" and (fake.fail_open[path] or 0) > 0 then
     fake.fail_open[path] = fake.fail_open[path] - 1
@@ -321,7 +374,11 @@ os.remove = function(path)
     fake.fail_remove[path] = fake.fail_remove[path] - 1
     return nil, path .. ": Operation not permitted"
   end
-  return real_remove(path)
+  local ok, err = real_remove(path)
+  local h = hooks.after_remove[path]
+  hooks.after_remove[path] = nil
+  if h then h() end
+  return ok, err
 end
 
 os.rename = function(from, to)
@@ -361,6 +418,20 @@ local function load_module()
 end
 
 local function term(id) return { block_id = id, creator_name = TERMINAL } end
+
+-- A session with tabs: each is { label, block, ... }, a block being a terminal's id or a
+-- block table. Its windows are named w1, w2, ... in order, each with one layer.
+local function window(id, tab)
+  local blocks = {}
+  for i = 2, #tab do blocks[#blocks + 1] = type(tab[i]) == "table" and tab[i] or term(tab[i]) end
+  return { window_id = id, label = tab[1], layers = { { kind = "tiled", blocks = blocks } } }
+end
+local function tabbed(session_id, label, ...)
+  local s = { session_id = session_id, label = label, windows = {}, blocks = {} }
+  for i, tab in ipairs{ ... } do s.windows[i] = window("w" .. i, tab) end
+  return s
+end
+local function tab_path(session, tab) return DIR .. "/tabs/" .. enc(session) .. "/" .. enc(tab) end
 
 local function logged(text)
   for _, l in ipairs(fake.logs) do if l:find(text, 1, true) then return true end end
@@ -2781,6 +2852,265 @@ cases.store_notice_results = function()
   check(not res.warning:find("same store", 1, true) and not res.store_notice:find(res.warning, 1, true),
     "the warning and the notice were mixed")
   check(notice_problem(res.store_notice, ENV_VAR, false) == nil, "with a warning: " .. tostring(notice_problem(res.store_notice, ENV_VAR, false)))
+end
+
+-- Tab themes -----------------------------------------------------------------------
+
+local NOTE = { block_id = "n1", creator_name = "com.example.other" } -- a block that is no terminal
+local BIG_BG = "\027]11;#000000\007" -- ghostty:Big's background
+
+-- The tabs entries of a store as "session/tab=theme" words, sorted; "" when there are none.
+local function tabs_of(d)
+  local out = {}
+  for s, tabs in pairs(d.tabs) do for t, v in pairs(tabs) do out[#out + 1] = s .. "/" .. t .. "=" .. v end end
+  table.sort(out)
+  return table.concat(out, " ")
+end
+local function want_tabs(want, what)
+  local got = tabs_of(read_store())
+  check(got == want, (what or "tabs") .. ": \"" .. got .. "\", want \"" .. want .. "\"")
+end
+local function set(name, session_id, block_id, theme)
+  local ok, res = run_action(name, { session_id = session_id, block_id = block_id }, { theme = theme })
+  check(ok, name .. " " .. theme .. " on " .. tostring(block_id) .. " failed: " .. tostring(res))
+  return res
+end
+
+-- Pane: Set Theme in a tab with a name and one terminal saves the theme by the names too,
+-- and default forgets both; the other tabs' entries are not touched.
+cases.tab_save_forget = function()
+  write_store({ sources = sources(), tabs = { work = { b = BIG } } })
+  fake.sessions = { tabbed("s1", "work", { "a", "b1" }, { "b", "b2" }) }
+  load_module().setup()
+  local res = set("pane_theme", "s1", "b1", T1)
+  check(res.remembered == "b1" and res.tab == "a" and res.warning == nil, "the result: " .. tostring(res.tab) .. ", " .. tostring(res.warning))
+  want_tabs("work/a=rex:t1 work/b=ghostty:Big", "after the theme")
+  check(read_store().panes.b1 == T1, "the pane entry was not saved")
+  check(read_text(tab_path("work", "a")) == "rex:t1\n", "the tab entry is not the id on one line")
+  for i = 1, 2 do -- the second time there is nothing left to forget
+    res = set("pane_theme", "s1", "b1", "default")
+    check(res.forgotten == "b1" and res.tab == "a" and res.warning == nil, "default " .. i .. ": " .. tostring(res.tab) .. ", " .. tostring(res.warning))
+    want_tabs("work/b=ghostty:Big", "after default " .. i)
+    check(not (read_store().panes or {}).b1, "the pane entry was not forgotten")
+  end
+end
+
+-- A tab that cannot be told apart by name, or holds more than one terminal, is not
+-- remembered by name, and an entry under its name is neither changed nor forgotten.
+cases.tab_not_usable = function()
+  local floating = tabbed("s1", "work", { "a", "b1" })
+  floating.windows[1].layers[2] = { kind = "floating", blocks = { term("b2") } }
+  local function broken(windows) return { session_id = "s1", label = "work", windows = windows, blocks = { term("b1") } } end
+  local rows = {
+    ["a split tab"] = tabbed("s1", "work", { "a", "b1", "b2" }),
+    ["a second terminal in another layer"] = floating,
+    ["two tabs with one name"] = tabbed("s1", "work", { "a", "b1" }, { "a", "b2" }),
+    ["a second tab of the name without a terminal"] = tabbed("s1", "work", { "a", "b1" }, { "a", NOTE }),
+    ["a session without a name"] = tabbed("s1", nil, { "a", "b1" }),
+    ["a session with an empty name"] = tabbed("s1", "", { "a", "b1" }),
+    ["a tab without a name"] = tabbed("s1", "work", { false, "b1" }),
+    ["a tab with an empty name"] = tabbed("s1", "work", { "", "b1" }),
+    ["a detached pane"] = broken({}),
+    ["no windows"] = broken(nil),
+    ["windows that are no list"] = broken("windows"),
+    ["windows of no table"] = broken({ 1, "x" }),
+    ["a window without layers"] = broken({ { window_id = "w1", label = "a" } }),
+    ["layers that are no list"] = broken({ { window_id = "w1", label = "a", layers = 5 } }),
+    ["a layer without blocks"] = broken({ { window_id = "w1", label = "a", layers = { 1, {}, { blocks = "x" }, { blocks = { 2 } } } } }),
+  }
+  for what, session in pairs(rows) do
+    real.exec({ "rm", "-rf", DIR })
+    write_store({ sources = sources(), tabs = { work = { a = BIG } } })
+    fake.sessions = { session }
+    load_module().setup()
+    for _, theme in ipairs{ T1, "default" } do
+      local res = set("pane_theme", "s1", "b1", theme)
+      check(res.applied == theme and res.tab == nil and res.warning == nil, what .. ", " .. theme .. ": " .. tostring(res.tab) .. ", " .. tostring(res.warning))
+      check((read_store().panes or {}).b1 == (theme == T1 and T1 or nil), what .. ": the pane entry is not what " .. theme .. " leaves")
+      want_tabs("work/a=ghostty:Big", what .. ", " .. theme)
+    end
+  end
+end
+
+-- A block that is no terminal does not count: beside one terminal the tab is usable.
+cases.tab_other_block = function()
+  write_store({ sources = sources() })
+  fake.sessions = { tabbed("s1", "work", { "a", NOTE, "b1" }) }
+  load_module().setup()
+  check(set("pane_theme", "s1", "b1", T1).tab == "a", "the tab was not remembered")
+  want_tabs("work/a=rex:t1")
+end
+
+-- Both names are encoded like every key, each on its own; one that is too long leaves the
+-- pane entry and warns for a theme, and says nothing for default.
+cases.tab_key_encoding = function()
+  local names = { "Work", "work", "a/b", "/", ".", "..", "50%", "x y", "t\195\169" }
+  write_store({ sources = sources() })
+  local tabs = {}
+  for i, n in ipairs(names) do tabs[i] = { n, "b" .. i } end
+  fake.sessions = { tabbed("s1", "Work", unpack(tabs)), tabbed("s2", "work", { "Work", "c1" }), tabbed("s3", "../x", { "a", "d1" }) }
+  load_module().setup()
+  for i in ipairs(names) do set("pane_theme", "s1", "b" .. i, T1) end
+  set("pane_theme", "s2", "c1", T2)
+  set("pane_theme", "s3", "d1", BIG)
+  for _, n in ipairs(names) do check(trim(read_text(tab_path("Work", n))) == T1, "no entry for the tab " .. n) end
+  check(#ls(DIR .. "/tabs/%57ork") == #names, "the folder of Work holds " .. #ls(DIR .. "/tabs/%57ork") .. " files, want " .. #names)
+  check(trim(read_text(DIR .. "/tabs/work/%57ork")) == T2, "no entry for the session work")
+  check(trim(read_text(DIR .. "/tabs/%2E%2E%2Fx/a")) == BIG, "no entry for the session ../x")
+  -- Too long, by the tab's name and by the session's; 240 bytes still fit.
+  local fits, long = ("n"):rep(240), ("n"):rep(241)
+  for what, session in pairs({ tab = tabbed("s1", "ok", { long, "b1" }), session = tabbed("s1", long, { "ok", "b1" }) }) do
+    fake.sessions = { session }
+    local before = tabs_of(read_store())
+    local res = set("pane_theme", "s1", "b1", T2)
+    check(res.remembered == "b1" and res.note == nil and res.tab == nil, "a long " .. what .. " name: the result")
+    check(nonempty(res.warning) and res.warning:find("more than 240", 1, true) and res.warning:find("reopened", 1, true),
+      "a long " .. what .. " name: the warning is " .. tostring(res.warning))
+    check(read_store().panes.b1 == T2, "a long " .. what .. " name: the pane entry was not saved")
+    res = set("pane_theme", "s1", "b1", "default")
+    check(res.forgotten == "b1" and res.tab == nil and res.warning == nil, "a long " .. what .. " name, default: " .. tostring(res.warning))
+    want_tabs(before, "a long " .. what .. " name")
+  end
+  fake.sessions = { tabbed("s1", fits, { fits, "b1" }) }
+  check(set("pane_theme", "s1", "b1", T2).tab == fits and read_store().tabs[fits][fits] == T2, "names of 240 bytes were not stored")
+end
+
+-- A view that fails: the pane action works as before, and its result says what does not.
+cases.tab_view_failure = function()
+  write_store({ sources = sources(), tabs = { work = { a = BIG } } })
+  fake.sessions = { tabbed("s1", "work", { "a", "b1" }) }
+  load_module().setup()
+  fake.fail_view.s1 = 1
+  local res = set("pane_theme", "s1", "b1", T1)
+  check(res.remembered == "b1" and res.tab == nil and shows("b1", RACE_T1), "the theme was not applied as before")
+  check(nonempty(res.warning) and res.warning:find("fake view failure", 1, true) and res.warning:find("will not follow", 1, true),
+    "the theme's warning: " .. tostring(res.warning))
+  check(read_store().panes.b1 == T1, "the pane entry was not saved")
+  fake.fail_view.s1 = 1
+  res = set("pane_theme", "s1", "b1", "default")
+  check(res.forgotten == "b1" and res.tab == nil and shows("b1", nil), "default was not applied as before")
+  check(nonempty(res.warning) and res.warning:find("fake view failure", 1, true) and res.warning:find("not forgotten", 1, true),
+    "default's warning: " .. tostring(res.warning))
+  check(not (read_store().panes or {}).b1, "the pane entry was not forgotten")
+  want_tabs("work/a=ghostty:Big")
+end
+
+-- A tab entry that cannot be saved or forgotten is a warning, the pane's choice stands; a
+-- pane entry that cannot be saved leaves the tab entry as it was.
+cases.tab_save_failure = function()
+  write_store({ sources = sources(), tabs = { work = { a = BIG } } })
+  fake.sessions = { tabbed("s1", "work", { "a", "b1" }) }
+  load_module().setup()
+  local path = tab_path("work", "a")
+  fake.fail_rename[path] = 1
+  local res = set("pane_theme", "s1", "b1", T1)
+  check(res.remembered == "b1" and res.note == nil and res.tab == nil and shows("b1", RACE_T1), "a failed tab save: the result")
+  check(nonempty(res.warning) and res.warning:find("Operation not permitted", 1, true), "a failed tab save: the warning is " .. tostring(res.warning))
+  check(read_store().panes.b1 == T1, "a failed tab save: the pane entry was not saved")
+  want_tabs("work/a=ghostty:Big", "a failed tab save")
+  fake.fail_rename[DIR .. "/panes/b1"] = 1
+  res = set("pane_theme", "s1", "b1", T2)
+  check(res.note and res.tab == nil, "a failed pane save: the result")
+  want_tabs("work/a=ghostty:Big", "a failed pane save")
+  fake.fail_remove[path] = 2
+  res = set("pane_theme", "s1", "b1", "default")
+  check(res.forgotten == "b1" and res.tab == nil, "a failed tab forget: the result")
+  check(nonempty(res.warning) and res.warning:find("Operation not permitted", 1, true), "a failed tab forget: the warning is " .. tostring(res.warning))
+  want_tabs("work/a=ghostty:Big", "a failed tab forget")
+end
+
+-- The server is asked before the first save: a call can suspend the action, and nothing
+-- may run between the two saves.
+cases.tab_saves_together = function()
+  write_store({ sources = sources(), tabs = { work = { b = BIG } } }) -- the folder is there: one rename each
+  fake.sessions = { tabbed("s1", "work", { "a", "b1" }) }
+  load_module().setup()
+  local order = {}
+  fake.on_view = function() order[#order + 1] = "view" end
+  hooks.on_rename = function(_, to)
+    order[#order + 1] = to == DIR .. "/panes/b1" and "pane" or to == tab_path("work", "a") and "tab" or to
+    return true
+  end
+  set("pane_theme", "s1", "b1", T1)
+  hooks.on_rename = nil
+  check(table.concat(order, " ") == "view pane tab", "the order was: " .. table.concat(order, " "))
+end
+
+-- Session: Set Theme, and its default, forget every tab entry of the session's name, also
+-- of tabs that are not open, and of no other name.
+cases.tab_session_clears = function()
+  for _, theme in ipairs{ T2, "default" } do
+    real.exec({ "rm", "-rf", DIR })
+    write_store({ sources = sources(), panes = { b1 = T1 },
+      tabs = { work = { a = T1, ["Not Open"] = T1 }, Work = { a = T1 }, other = { a = BIG } } })
+    fake.sessions = { tabbed("s1", "work", { "a", "b1" }), tabbed("s2", "other", { "a", "c1" }) }
+    load_module().setup()
+    local res = set("session_theme", "s1", "b1", theme)
+    check(res.note == nil and res.warning == nil, theme .. ": " .. tostring(res.note or res.warning))
+    want_tabs("Work/a=rex:t1 other/a=ghostty:Big", theme)
+    check(not (read_store().panes or {}).b1, theme .. ": the pane entry was not forgotten")
+  end
+end
+
+-- A tab entry that cannot be forgotten, or a folder that cannot be listed, is reported like
+-- every other save that failed; a name that cannot be read has its warning.
+cases.tab_session_clear_failure = function()
+  write_store({ sources = sources(), tabs = { work = { a = T1 } } })
+  fake.sessions = { tabbed("s1", "work", { "a", "b1" }) }
+  load_module().setup()
+  fake.fail_remove[tab_path("work", "a")] = 1
+  local res = set("session_theme", "s1", "b1", T2)
+  check(res.note and res.note:find("Operation not permitted", 1, true) and res.remembered == nil, "a failed removal: " .. tostring(res.note))
+  sh("chmod 000 '" .. DIR .. "/tabs/work'")
+  res = set("session_theme", "s1", "b1", T2)
+  sh("chmod 755 '" .. DIR .. "/tabs/work'")
+  check(res.note and res.note:find(DIR .. "/tabs/work", 1, true) and res.remembered == nil, "a folder that cannot be listed: " .. tostring(res.note))
+  fake.fail_view.s1 = 1
+  res = set("session_theme", "s1", "b1", "default")
+  check(nonempty(res.warning) and res.note == nil, "an unread name: " .. tostring(res.warning))
+  want_tabs("work/a=rex:t1", "an unread name")
+end
+
+-- A pane that appears while Session: Set Theme waits for the server is part of the session
+-- the theme is for: an entry it already took from its tab is forgotten too.
+cases.tab_session_new_pane = function()
+  write_store({ sources = sources(), tabs = { work = { b = T1 } } })
+  fake.sessions = { tabbed("s1", "work", { "a", "b1" }) }
+  load_module().setup()
+  fake.on_view = function()
+    fake.on_view = nil
+    table.insert(fake.sessions[1].windows, window("w2", { "b", "b2" }))
+    real.exec({ "mkdir", "-p", DIR .. "/panes" })
+    write(DIR .. "/panes/b2", T1 .. "\n") -- as the watcher does for a pane of a remembered tab
+  end
+  local res = set("session_theme", "s1", "b1", T2)
+  check(not (read_store().panes or {}).b2, "the new pane keeps the entry it took from its tab")
+  check(has(res.blocks, "b2") and shows("b2", RACE_T2), "the new pane was not painted")
+end
+
+-- The pane picker and Add Theme to Favorites find the tab's theme, below the pane's own
+-- and above the session's; the session picker does not look at tabs.
+cases.tab_picker = function()
+  write_store({ sources = sources(), panes = { b1 = BIG }, tabs = { work = { a = T1 } }, session_ids = { s1 = T2 }, sessions = { work = T2 } })
+  fake.sessions = { tabbed("s1", "work", { "a", "b1" }, { "split", "b2", "b3" }) }
+  load_module().setup()
+  local ctx = { session_id = "s1", block_id = "b1" }
+  local function current(name, c, id, subtitle, what)
+    local it = picker(name, c)[1]
+    check(it and it.id == id and it.subtitle == subtitle, what .. ": " .. tostring(it and it.id) .. ", " .. tostring(it and it.subtitle))
+  end
+  current("pane_theme", ctx, BIG, "Current · pane", "its own entry")
+  os.remove(DIR .. "/panes/b1")
+  current("pane_theme", ctx, T1, "Current · tab", "the tab's entry")
+  check(fake.warning == nil, "a warning: " .. tostring(fake.warning))
+  current("pane_theme", { session_id = "s1", block_id = "b2" }, T2, "Current · session", "a pane of a split tab")
+  current("session_theme", ctx, T2, "Current · session", "the session picker")
+  local ok, res = run_action("pane_theme_favorite", ctx, {})
+  check(ok and res.favorite == T1, "the favorite: " .. tostring(ok and res.favorite or res))
+  -- A view that fails: the picker falls back to the session's theme, and says so.
+  fake.fail_view.s1 = 1
+  current("pane_theme", ctx, T2, "Current · session", "an unread view")
+  check(nonempty(fake.warning), "the unread view was not reported")
 end
 
 local run = cases[CASE]

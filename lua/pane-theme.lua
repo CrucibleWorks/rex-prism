@@ -340,7 +340,8 @@ end
 -- See "Store" in the header.
 
 local SUBDIRS = { panes = "panes", session_ids = "session-ids", sessions = "sessions", favorites = "favorites" }
-local WHAT = { panes = "pane", session_ids = "session id", sessions = "session name", favorites = "favorite" }
+local WHAT = { panes = "pane", session_ids = "session id", sessions = "session name", favorites = "favorite",
+  tabs = "tab name" }
 
 -- Uppercase letters are encoded too: the Macs' file systems ignore case, so "Work"
 -- and "work" would otherwise be one file. With "%" always encoded, two names can
@@ -353,15 +354,36 @@ local function decode_key(name)
   return (name:gsub("%%([0-9A-Fa-f][0-9A-Fa-f])", function(h) return string.char(tonumber(h, 16)) end))
 end
 
--- The path of an entry inside the folder dir, or nil and an error message.
-local function entry_path(dir, kind, key)
+-- The file name of a key, or nil and an error message.
+local function file_name(kind, key)
   if type(key) ~= "string" or key == "" then return nil, "cannot store a " .. WHAT[kind] .. " without a name" end
   local name = encode_key(key)
   if #name > KEY_MAX then
     return nil, "cannot store the " .. WHAT[kind] .. " " .. key .. ": its file name would be " .. #name
       .. " bytes, more than " .. KEY_MAX
   end
-  return dir .. "/" .. SUBDIRS[kind] .. "/" .. name
+  return name
+end
+
+-- The folder of the tab entries of a session label, or nil and an error message.
+local function tabs_dir(dir, label)
+  local name, err = file_name("sessions", label)
+  if not name then return nil, err end
+  return dir .. "/tabs/" .. name
+end
+
+-- The path of an entry inside the folder dir, or nil and an error message. The key of a
+-- "tabs" entry is a tab: { session = <session label>, label = <tab label> }.
+local function entry_path(dir, kind, key)
+  local parent, perr = dir .. "/" .. tostring(SUBDIRS[kind]), nil
+  if kind == "tabs" then
+    parent, perr = tabs_dir(dir, key.session)
+    if not parent then return nil, perr end
+    key = key.label
+  end
+  local name, err = file_name(kind, key)
+  if not name then return nil, err end
+  return parent .. "/" .. name
 end
 
 -- Problems the user must act on. rex.log does nothing while an action runs (Rex's
@@ -720,6 +742,25 @@ local function remember(kind, key, value)
   return put_value(path, value)
 end
 
+-- Forgets every tab entry of a session label (the label can be stored). Returns nil or an
+-- error message; the first file that cannot be removed stops the rest.
+local function forget_tabs(label)
+  local serr = ensure_store()
+  if serr then return serr end
+  local dir = tabs_dir(STORE_DIR, label)
+  local f, ferr = io.open(dir, "rb")
+  if f then f:close() elseif no_such_file(ferr) then return nil end
+  local r, err = rex.exec({ "ls", "-1", dir })
+  if r == nil or not r.ok then
+    return "cannot list " .. dir .. ": " .. tostring(err or r.stderr:gsub("%s+$", ""))
+  end
+  for name in r.stdout:gmatch("[^\n]+") do
+    local derr = drop_value(dir .. "/" .. name)
+    if derr then return derr end
+  end
+  return nil
+end
+
 -- The favorites, newest first (by the stored stamp, ties by key), as { id, key, t },
 -- or nil and an error message. A stamp that is not a plain integer from 0 to
 -- STAMP_MAX counts as 0: listed last, and never the newest.
@@ -974,27 +1015,88 @@ local function resolve(id)
   return nil, "unrecognized theme id (expected default, rex:<id> or ghostty:<name>): " .. id
 end
 
--- The session's label, or nil when it has none; nil and an error message when it
--- cannot be read (the actions use only the label; the watcher needs the difference).
-local function session_label(session_id)
+-- What the server shows of a session: its label and its windows. nil without a session
+-- id; nil and an error message when it cannot be read.
+local function session_view(session_id)
   if session_id == nil then return nil end
   local view, err = rex.session.view{ session_id = session_id }
   if view == nil then return nil, tostring(err) end
-  local label = view.label
-  if type(label) == "string" and label ~= "" then return label end
-  return nil
+  return view
+end
+
+-- A label, or nil when it is none (missing or empty).
+local function named(label) return type(label) == "string" and label ~= "" and label or nil end
+
+local function list_of(v) return type(v) == "table" and v or {} end
+
+-- The blocks of a window of a view, over all its layers.
+local function window_blocks(window)
+  local blocks = {}
+  for _, layer in ipairs(list_of(list_of(window).layers)) do
+    for _, b in ipairs(list_of(list_of(layer).blocks)) do
+      if type(b) == "table" then blocks[#blocks + 1] = b end
+    end
+  end
+  return blocks
+end
+
+-- The tabs of a view a theme can be remembered for, by the names a reopened workspace
+-- brings back: { [block id] = { session = <session label>, label = <tab label> } }. The
+-- session and the tab have a name, no other tab of the session has the same one, and the
+-- tab holds exactly one terminal (block id), so the names say which pane is meant. A view
+-- without that, or without windows, has none; that is never an error.
+local function usable_tabs(view)
+  local tabs, count = {}, {}
+  local session = named(view.label)
+  if not session then return tabs end
+  local windows = list_of(view.windows)
+  for _, w in ipairs(windows) do
+    local label = named(list_of(w).label)
+    if label then count[label] = (count[label] or 0) + 1 end
+  end
+  for _, w in ipairs(windows) do
+    local label, terminals = named(list_of(w).label), {}
+    for _, b in ipairs(window_blocks(w)) do
+      if b.creator_name == TERMINAL then terminals[#terminals + 1] = b end
+    end
+    if label and count[label] == 1 and #terminals == 1 and terminals[1].block_id then
+      tabs[terminals[1].block_id] = { session = session, label = label }
+    end
+  end
+  return tabs
+end
+
+-- The session's label, or nil when it has none; nil and an error message when it
+-- cannot be read (the actions use only the label; the watcher needs the difference).
+local function session_label(session_id)
+  local view, err = session_view(session_id)
+  if not view then return nil, err end
+  return named(view.label)
 end
 
 -- The theme the store holds for the action's pane (with_pane) or session, and where
--- it came from ("pane", "session" or "session name"), or nil. Same precedence as
--- the watcher: the block's own entry, then the session's id, then its label.
+-- it came from ("pane", "tab", "session" or "session name"), or nil. Same precedence as
+-- the watcher: the block's own entry, then its tab's, then the session's id, then its
+-- label. The session alone (not with_pane) has no pane and no tab.
 local function current_in(ctx, with_pane)
-  local id = with_pane and lookup("panes", ctx.block_id)
-  if id then return id, "pane" end
-  id = lookup("session_ids", ctx.session_id)
+  local view
+  local function read_view()
+    local verr
+    view, verr = session_view(ctx.session_id)
+    if verr then notice("cannot read the session's name (" .. verr .. "), so a theme remembered by it is not shown") end
+  end
+  if with_pane then
+    local id = lookup("panes", ctx.block_id)
+    if id then return id, "pane" end
+    read_view()
+    local tab = view and usable_tabs(view)[ctx.block_id]
+    id = tab and lookup("tabs", tab)
+    if id then return id, "tab" end
+  end
+  local id = lookup("session_ids", ctx.session_id)
   if id then return id, "session" end
-  local label, lerr = session_label(ctx.session_id)
-  if lerr then notice("cannot read the session's name (" .. lerr .. "), so a theme remembered by it is not shown") end
+  if not with_pane then read_view() end
+  local label = view and named(view.label)
   id = label and lookup("sessions", label)
   if id then return id, "session name" end
   return nil
@@ -1203,19 +1305,39 @@ local M = {}
 
 -- Remembered themes --------------------------------------------------
 
--- Remembers (or, for "default", forgets) a theme for one block. Returns nil or an
--- error message.
-local function remember_pane(block_id, id)
-  local err = remember("panes", block_id, (id ~= "default") and id or nil)
+-- Remembers (or, for "default", forgets) a theme for one block and, when it is in a
+-- usable tab (tab, see usable_tabs; else nil), for that tab. The block comes first, and
+-- the tab only follows a block that was saved. Forgetting clears the tab before and after
+-- the block: the first lets a watcher that is adopting the tab's theme see the change (see
+-- adopt), the second removes what one that is copying the block's entry to the tab wrote
+-- from an entry it read just before (see sync_tab). A tab that fails is a notice: the
+-- block's entry decides. Returns nil or an error message for the block, and whether the
+-- tab's entry was saved (or forgotten).
+local function remember_pane(block_id, tab, id)
+  local new = (id ~= "default") and id or nil
+  local long = tab and select(2, entry_path(STORE_DIR, "tabs", tab))
+  if long then
+    if new then notice(long .. ", so this theme will not follow a reopened workspace") end
+    tab = nil
+  end
+  if tab and not new then remember("tabs", tab, nil) end -- a failure shows up again below
+  local err = remember("panes", block_id, new)
   if err then rex.log("warn", "pane-theme: " .. err) end
-  return err
+  if not tab or (new and err) then return err, false end
+  local terr = remember("tabs", tab, new)
+  if terr then
+    notice(terr .. (new and ", so this theme will not follow a reopened workspace"
+      or ", so a theme remembered for the tab is not forgotten"))
+  end
+  return err, not terr
 end
 
 -- Remembers (or, for "default", forgets) a theme for a session, by id and by label
--- when it has one, then forgets the entries of its blocks, which the theme is about
--- to recolor. Each is its own file operation, in that order; the first that fails
--- stops the rest. A label too long to store is skipped with a warning (the id still
--- holds the theme). Returns nil or an error message, whether the label was stored
+-- when it has one, then forgets the entries of the label's tabs and of its blocks, which
+-- the theme is about to recolor, and the tabs' once more (as remember_pane does). Each is
+-- its own file operation, in that order; the first that fails stops the rest. A label too
+-- long to store is skipped with a warning (the id still holds the theme; its tabs have no
+-- entries). Returns nil or an error message, whether the label was stored
 -- (or forgotten), whether it was skipped as too long, whether the session id entry
 -- was stored (or forgotten), and the set of blocks whose entries were forgotten.
 local function remember_session(session_id, label, block_ids, id)
@@ -1231,6 +1353,7 @@ local function remember_session(session_id, label, block_ids, id)
     else
       err = remember("sessions", label, new)
       label_done = not err
+      err = err or forget_tabs(label)
     end
   end
   for _, block_id in ipairs(block_ids) do
@@ -1238,6 +1361,7 @@ local function remember_session(session_id, label, block_ids, id)
     err = remember("panes", block_id, nil)
     if not err then cleared[block_id] = true end
   end
+  if not err and label_done then err = forget_tabs(label) end
   if err then rex.log("warn", "pane-theme: " .. err) end
   return err, label_done, label_skipped, id_done, cleared
 end
@@ -1778,11 +1902,20 @@ function M.setup(opts)
       local theme, rerr = resolve(id)
       if not theme then fail_with(rerr, mine) end
       if not ctx.block_id then fail_with("no block to apply the theme to", mine) end
+      -- The pane's tab. Asked before anything is saved: a server call can suspend the
+      -- action, and none may sit between the pane's save and the tab's.
+      local view, verr = session_view(ctx.session_id)
+      local tab = view and usable_tabs(view)[ctx.block_id] or nil
+      if verr then
+        notice("cannot read the session's tabs (" .. verr .. "), so " .. (id == "default"
+          and "a theme remembered for the pane's tab is not forgotten"
+          or "this theme will not follow a reopened workspace"))
+      end
       -- What decides this pane before the save (see observe).
       local pane_before = lookup("panes", ctx.block_id)
       local session_before = lookup("session_ids", ctx.session_id)
       -- The choice is saved (or forgotten) first, so it holds even when the write fails.
-      local persist_err = remember_pane(ctx.block_id, id)
+      local persist_err, tab_done = remember_pane(ctx.block_id, tab, id)
       local policy = persist_err and ("; theme not remembered: " .. persist_err) or ""
       local want_pane = pane_before
       if not persist_err then want_pane = (id ~= "default") and id or nil end
@@ -1811,6 +1944,7 @@ function M.setup(opts)
       else
         result.remembered = ctx.block_id
       end
+      if tab_done then result.tab = tab.label end
       return with_store_notice(with_warning(result, mine))
     end,
   }
@@ -1829,8 +1963,12 @@ function M.setup(opts)
       if id == nil then return with_warning(nil, mine) end
       local theme, rerr = resolve(id)
       if not theme then fail_with(rerr, mine) end
-      local res, lerr = rex.call("session.list_blocks", { session_id = ctx.session_id })
-      if res == nil then fail_with(tostring(lerr) .. "; nothing was changed", mine) end
+      -- The name is read before the panes are listed, so no server call sits between the
+      -- listing and the saves: a pane that shows up during a call is in the listing, and an
+      -- entry the watcher gave it from its tab is forgotten with the others.
+      local label, lerr = session_label(ctx.session_id)
+      local res, berr = rex.call("session.list_blocks", { session_id = ctx.session_id })
+      if res == nil then fail_with(tostring(berr) .. "; nothing was changed", mine) end
       local terminals, all = {}, {}
       for _, b in ipairs(res.blocks or {}) do
         if b.block_id then
@@ -1842,7 +1980,6 @@ function M.setup(opts)
       local session_before, pane_before = lookup("session_ids", ctx.session_id), {}
       for _, block_id in ipairs(terminals) do pane_before[block_id] = lookup("panes", block_id) end
       -- The policy is saved (or forgotten) first, so it holds even when a pane fails.
-      local label, lerr = session_label(ctx.session_id)
       if lerr then
         notice("cannot read the session's name (" .. lerr .. "), so " .. (id == "default"
           and "a theme remembered by the name is not forgotten"
