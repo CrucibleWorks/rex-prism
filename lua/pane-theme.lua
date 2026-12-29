@@ -526,24 +526,32 @@ local function remove_leftovers()
 end
 local leftovers_removed = false -- once per process, at its first write or its migration
 
--- Puts value (one line) at path: a unique temp file in TMP_DIR, then a rename, which
--- replaces the old file in one step. Makes the folders when they are missing.
--- Returns nil or an error message. A temp file is left behind only when the writer is
--- killed between the two steps (remove_leftovers clears it later).
-local function put_value(path, value)
+-- Writes value (one line) to a unique temp file in TMP_DIR, made with dir when it is
+-- missing. Returns its path, or nil and an error message.
+local function write_temp(dir, value)
   if not leftovers_removed then
     leftovers_removed = true
     remove_leftovers()
   end
-  local dir = path:match("^(.*)/[^/]*$")
   local tmp = TMP_DIR .. "/" .. unique_name()
   local err = write_file(tmp, value .. "\n")
   if err then
     os.remove(tmp)
     rex.exec({ "mkdir", "-p", TMP_DIR, dir })
     err = write_file(tmp, value .. "\n")
-    if err then os.remove(tmp) return err end
+    if err then os.remove(tmp) return nil, err end
   end
+  return tmp
+end
+
+-- Puts value (one line) at path: a unique temp file in TMP_DIR, then a rename, which
+-- replaces the old file in one step. Makes the folders when they are missing.
+-- Returns nil or an error message. A temp file is left behind only when the writer is
+-- killed between the two steps (remove_leftovers clears it later).
+local function put_value(path, value)
+  local dir = path:match("^(.*)/[^/]*$")
+  local tmp, err = write_temp(dir, value)
+  if not tmp then return err end
   local ok, rerr = os.rename(tmp, path)
   if not ok and no_such_file(rerr) then
     rex.exec({ "mkdir", "-p", dir })
@@ -554,6 +562,24 @@ local function put_value(path, value)
     return "cannot save " .. path .. ": " .. tostring(rerr)
   end
   return nil
+end
+
+-- Like put_value, but never replaces a file: ln fails when there is one at path, so what
+-- another process saved there meanwhile stays. Returns whether it made the file, and an
+-- error message when it did not although there is none.
+local function create_value(path, value)
+  local dir = path:match("^(.*)/[^/]*$")
+  local tmp, err = write_temp(dir, value)
+  if not tmp then return false, err end
+  local r, lerr = rex.exec({ "ln", tmp, path })
+  if not (r and r.ok) and not exists(path) then
+    rex.exec({ "mkdir", "-p", dir })
+    r, lerr = rex.exec({ "ln", tmp, path })
+  end
+  os.remove(tmp)
+  if r and r.ok then return true end
+  if exists(path) then return false end
+  return false, "cannot save " .. path .. ": " .. tostring(lerr or r.stderr:gsub("%s+$", ""))
 end
 
 -- Removes the file at path; one that is not there is fine. Returns nil or an error message.
@@ -1067,7 +1093,7 @@ local function usable_tabs(view)
 end
 
 -- The session's label, or nil when it has none; nil and an error message when it
--- cannot be read (the actions use only the label; the watcher needs the difference).
+-- cannot be read.
 local function session_label(session_id)
   local view, err = session_view(session_id)
   if not view then return nil, err end
@@ -1423,39 +1449,74 @@ local function terminal_blocks(session_id)
 end
 
 -- The theme id remembered for a block, or nil when none is. Precedence: the block's
--- own entry, then its session's id, then its session's label. label is the session's
--- label when it is already known (false: it has none), so no call is made; when it is
--- nil and needed, it is asked for. The second value is the label as known after the
--- call. Returns nil, the label, an error message and "closed" or nil when it cannot
--- tell: the store cannot be used, or the session's name cannot be read ("closed" when
--- the server says the session does not exist). That is not "nothing remembered": the
--- caller tries again.
-local function remembered_id(session_id, block_id, label)
+-- own entry, then its tab's (a usable one, see usable_tabs), then its session's id, then
+-- its session's label. place is what the server said of where the block is, when that is
+-- already known, so no call is made: { label, tab }, each nil when it has none; when place
+-- is nil and needed, it is asked for. The second value is the place as known after the
+-- call; the fourth is "tab" when the tab's entry decided. Returns nil, the place, an error
+-- message and "closed" or nil when it cannot tell: the store cannot be used, an entry
+-- cannot be read, or the session cannot be read ("closed" when the server says it does not
+-- exist). That is not "nothing remembered", and never a reason to fall back to a lower
+-- entry (the session's id included, when the tab is unknown): the caller tries again.
+local function remembered_id(session_id, block_id, place)
   local serr = ensure_store()
-  if serr then return nil, label, serr end
-  -- An entry that cannot be read is "cannot tell", never a reason to fall back to a
-  -- lower one (see read_entry).
+  if serr then return nil, place, serr end
   local function entry(kind, key)
     local path = entry_path(STORE_DIR, kind, key)
     if not path then return nil end
     return read_entry(path)
   end
   local id, err = entry("panes", block_id)
-  if err then return nil, label, err end
-  if id then return id, label end
-  id, err = entry("session_ids", session_id)
-  if err then return nil, label, err end
-  if id then return id, label end
-  if label == nil then
-    local lerr
-    label, lerr = session_label(session_id)
-    if lerr then return nil, nil, "cannot read the session's name: " .. lerr, rpc_gone(lerr) and "closed" or nil end
-    label = label or false
+  if id or err then return id, place, err end
+  if place == nil then
+    local view, verr = session_view(session_id)
+    if verr then return nil, nil, "cannot read the session's name: " .. verr, rpc_gone(verr) and "closed" or nil end
+    place = view and { label = named(view.label), tab = usable_tabs(view)[block_id] } or {} -- a detached block has no tab
   end
-  if not label then return nil, label end
-  id, err = entry("sessions", label)
-  if err then return nil, label, err end
-  return id, label
+  if place.tab then
+    id, err = entry("tabs", place.tab)
+    if id or err then return id, place, err, id and "tab" or nil end
+  end
+  id, err = entry("session_ids", session_id)
+  if id or err or not place.label then return id, place, err end
+  id, err = entry("sessions", place.label)
+  return id, place, err
+end
+
+-- Makes the theme id a block takes from its tab the block's own, so that a rename, a split
+-- or a server restart later finds it there. The entry is only created, never replaced: a
+-- choice saved meanwhile stays. An action that forgets the tab's theme clears the tab
+-- before the block (see remember_pane), so the tab is read again after the entry was made:
+-- when it no longer holds id the entry goes again. Returns whether id still stands; when
+-- not, the caller looks again. A failure is logged and id stands: the block is themed, but
+-- only by its tab.
+local function adopt(block_id, tab, id)
+  local path = entry_path(STORE_DIR, "panes", block_id)
+  if not path then return true end -- too long to store
+  local made, err = create_value(path, id)
+  if err then
+    warn_once("adopt " .. path, err .. "; the pane keeps its theme only while it is in its tab")
+    return true
+  end
+  if not made then return false end
+  if read_entry(entry_path(STORE_DIR, "tabs", tab)) == id then return true end
+  if read_entry(path) == id then
+    err = drop_value(path)
+    if err then rex.log("warn", "pane-theme: " .. err) end
+  end
+  return false
+end
+
+-- remembered_id, with a theme the tab decides made the block's own first. An entry that
+-- changed meanwhile is looked up again; the last time it is taken as it is, which also
+-- covers an empty entry file (it counts as none, but is not replaced).
+local function decide(session_id, block_id, place)
+  for _ = 1, 2 do
+    local id, err, how
+    id, place, err, how = remembered_id(session_id, block_id, place)
+    if how ~= "tab" or adopt(block_id, place.tab, id) then return id, place, err, how end
+  end
+  return remembered_id(session_id, block_id, place)
 end
 
 local function resolve_remembered(id)
@@ -1472,25 +1533,25 @@ end
 -- The policy is read twice: first, to know whether there is work and which theme,
 -- then again right after the process lookup, which can take a while. A theme an
 -- action set or forgot meanwhile wins: the watcher writes the new one, or nothing.
--- The second read reuses the label the first one read; when the first read did not
--- need it and the second does (the entry it found is gone), it asks the server and
--- then reads the files once more, so the last read before the write is of the files
--- only. What remains between that read and the write (resolving a changed theme, the
+-- The second read reuses the place (the session's label, the block's tab) the first one
+-- read; when the first read did not need it and the second does (the entry it found is
+-- gone), it asks the server and then reads the files once more, so the last read before
+-- the write is of the files only. What remains between that read and the write (resolving a changed theme, the
 -- writer's ps check and write, up to its timeout) is not coordinated with the actions
 -- and has no promised bound.
 local function apply_remembered(session_id, block_id)
-  local id, label, err, how = remembered_id(session_id, block_id)
+  local id, place, err, how = decide(session_id, block_id)
   if err then return err, how end
   if not id then return nil end
   local theme, rerr = resolve_remembered(id)
   if not theme then return rerr end
   local path, pid_or_err, why = tty_path(block_id, session_id)
   if not path then return pid_or_err, why end
-  local label_unknown = label == nil -- the first read did not need the session's name
+  local place_unknown = place == nil -- the first read did not need it
   local now
-  now, label, err, how = remembered_id(session_id, block_id, label)
-  if not err and label_unknown and label ~= nil then -- it asked the server: read the files again without a call
-    now, label, err, how = remembered_id(session_id, block_id, label)
+  now, place, err, how = decide(session_id, block_id, place)
+  if not err and place_unknown and place ~= nil then -- it asked the server: read the files again without a call
+    now, place, err, how = decide(session_id, block_id, place)
   end
   if err then return err, how end
   if not now then return nil end -- forgotten meanwhile: the pane is left alone

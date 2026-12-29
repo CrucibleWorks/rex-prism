@@ -3113,6 +3113,222 @@ cases.tab_picker = function()
   check(nonempty(fake.warning), "the unread view was not reported")
 end
 
+-- The watcher ------------------------------------------------------------------------
+
+-- A watcher (and the actions) on the store, started with nothing or the sessions given.
+local function start_watcher(store, ...)
+  store.sources, store.server_instance = sources(), store.server_instance or "inst-1"
+  write_store(store)
+  fake.sessions = { ... }
+  local m = load_module()
+  m.setup()
+  m.watch()
+  run_timers(fake.now + 1)
+  fake.calls = {}
+end
+-- Announces a session and its blocks, as opening a workspace does, and lets it settle.
+local function open_session(s)
+  fake.sessions[#fake.sessions + 1] = s
+  fake.handlers.session_created({}, { session = { session_id = s.session_id, label = s.label } })
+  for _, b in ipairs(listed_blocks(s)) do fake.handlers.block_created({ session_id = s.session_id }, { block_id = b.block_id }) end
+  run_timers(fake.now + 20)
+end
+local function pane_entry(id) return trim(read_text(DIR .. "/panes/" .. enc(id))) end
+-- No theme of these backgrounds was ever written to the block.
+local function never_shown(block_id, ...)
+  local path = "/dev/" .. fake_tty_of[pid_for(block_id)]
+  for _, w in ipairs(fake.writes) do
+    for _, bg in ipairs{ ... } do
+      check(w.path ~= path or not (w.data or ""):find(bg, 1, true), block_id .. " was painted " .. bg:gsub("%c", ""))
+    end
+  end
+end
+
+-- The reason for all this: a workspace closed and opened again (a new session, new panes,
+-- the same names) comes back with each tab's theme, and each pane then owns its theme.
+cases.tab_reopen = function()
+  start_watcher({}, tabbed("s1", "work", { "a", "b1" }, { "b", "b2" }, { "Window 1a2b3c4d", "b3" }))
+  set("pane_theme", "s1", "b1", T1)
+  set("pane_theme", "s1", "b2", T2)
+  set("pane_theme", "s1", "b3", BIG)
+  local before = tabs_of(read_store())
+  fake.sessions = {}
+  open_session(tabbed("s2", "work", { "a", "c1" }, { "b", "c2" }, { "Window 1a2b3c4d", "c3" }))
+  for b, bg in pairs({ c1 = RACE_T1, c2 = RACE_T2, c3 = BIG_BG }) do
+    check(writes_to(b) == 1 and shows(b, bg), b .. " got " .. writes_to(b) .. " write(s), or another theme")
+  end
+  check(pane_entry("c1") == T1 and pane_entry("c2") == T2 and pane_entry("c3") == BIG, "the new panes do not own their themes")
+  check(tabs_of(read_store()) == before, "the tab entries changed")
+  check(#ls(DIR .. "/.tmp") == 0, "temp files left in .tmp")
+end
+
+-- A pane's own entry beats the tab's; the tab's beats the session's id and name.
+cases.tab_precedence = function()
+  start_watcher({ panes = { c1 = BIG }, tabs = { work = { a = T1, b = T1 } }, session_ids = { s2 = T2 }, sessions = { work = T2 } })
+  open_session(tabbed("s2", "work", { "a", "c1" }, { "b", "c2" }, { "c", "c3" }))
+  check(shows("c1", BIG_BG) and pane_entry("c1") == BIG, "the pane's own entry did not win")
+  check(shows("c2", RACE_T1), "the tab's entry did not win over the session's")
+  check(shows("c3", RACE_T2) and pane_entry("c3") == nil, "a tab without an entry did not get the session's theme")
+end
+
+-- Splitting a colored tab does not spread its color, and a split tab that is reopened
+-- takes the session's theme.
+cases.tab_split_no_spread = function()
+  start_watcher({ sessions = { work = T2 } }, tabbed("s1", "work", { "a", "b1" }))
+  set("pane_theme", "s1", "b1", T1)
+  table.insert(fake.sessions[1].windows[1].layers[1].blocks, term("b2"))
+  fake.handlers.block_created({ session_id = "s1" }, { block_id = "b2" })
+  run_timers(fake.now + 20)
+  check(shows("b2", RACE_T2) and pane_entry("b2") == nil, "the new split did not get the session's theme")
+  never_shown("b2", RACE_T1)
+  open_session(tabbed("s2", "work", { "a", "c1", "c2" }))
+  check(shows("c1", RACE_T2) and shows("c2", RACE_T2), "the reopened split tab did not get the session's theme")
+  never_shown("c1", RACE_T1)
+  never_shown("c2", RACE_T1)
+end
+
+-- A view that cannot be read is "cannot tell": tried again, never a reason to fall back to
+-- the session's theme, not even to the one of its id.
+cases.tab_watcher_view_failure = function()
+  start_watcher({ tabs = { work = { a = T1 } }, session_ids = { s2 = T2, s3 = T2 }, sessions = { work = T2 } })
+  fake.fail_view.s2 = 5
+  open_session(tabbed("s2", "work", { "a", "c1" }))
+  check(writes_to("c1") == 1 and shows("c1", RACE_T1), "c1 got " .. writes_to("c1") .. " write(s), or another theme")
+  fake.fail_view.s3 = 100000
+  open_session(tabbed("s3", "work", { "a", "d1" }))
+  check(writes_to("d1") == 0, "d1 was painted although its tab could not be read")
+  check(100000 - fake.fail_view.s3 == 20, "the view was tried " .. (100000 - fake.fail_view.s3) .. " times, want 20")
+  -- The server says the session is gone: not tried again.
+  start_watcher({}, tabbed("s4", "work", { "a", "e1" }))
+  table.insert(fake.sessions[1].blocks, term("e2"))
+  fake.on_view = function() fake.sessions = {} end
+  fake.handlers.block_created({ session_id = "s4" }, { block_id = "e2" })
+  run_timers(fake.now + 20)
+  check(fake.calls["view:s4"] == 1, "a closed session was asked " .. tostring(fake.calls["view:s4"]) .. " times")
+end
+
+-- A pane in no window (detached) has no tab.
+cases.tab_detached_pane = function()
+  start_watcher({ tabs = { work = { a = T1 } }, sessions = { work = T2 } })
+  local s = tabbed("s2", "work", { "a", NOTE })
+  s.blocks = { term("c1") }
+  open_session(s)
+  check(shows("c1", RACE_T2), "the detached pane did not get the session's theme")
+end
+
+-- An action that runs whole while the watcher makes the tab's theme the pane's own, just
+-- before it creates the entry and just after: the action's choice stands, in the store and
+-- on the screen.
+local function adoption_race(action, theme, after)
+  for _, moment in ipairs{ "before_ln", "after_ln" } do
+    real.exec({ "rm", "-rf", DIR })
+    fake.writes = {}
+    start_watcher({ tabs = { work = { a = T1 } } })
+    local fired
+    hooks[moment] = function()
+      fired = true
+      set(action, "s2", "c1", theme)
+    end
+    open_session(tabbed("s2", "work", { "a", "c1" }))
+    check(fired, moment .. ": the watcher made no pane entry")
+    after(moment)
+    never_shown("c1", RACE_T1)
+  end
+end
+cases.tab_adopt_vs_pick = function()
+  adoption_race("pane_theme", T2, function(moment)
+    check(pane_entry("c1") == T2 and shows("c1", RACE_T2), moment .. ": the pick did not stand: " .. tostring(pane_entry("c1")))
+    want_tabs("work/a=rex:t2", moment)
+  end)
+end
+cases.tab_adopt_vs_default = function()
+  adoption_race("pane_theme", "default", function(moment)
+    check(pane_entry("c1") == nil, moment .. ": a forgotten theme came back: " .. tostring(pane_entry("c1")))
+    check(shows("c1", nil), moment .. ": c1 does not show the reset")
+    want_tabs("", moment)
+  end)
+end
+cases.tab_adopt_vs_session = function()
+  adoption_race("session_theme", T2, function(moment)
+    check(pane_entry("c1") == nil, moment .. ": the pane kept the tab's old theme: " .. tostring(pane_entry("c1")))
+    check(shows("c1", RACE_T2), moment .. ": c1 does not show the session's theme")
+    want_tabs("", moment)
+  end)
+end
+
+-- Default and Session: Set Theme clear the tab first: a watcher that adopts just after the
+-- pane's entry was cleared, before the action's last step, finds nothing to adopt.
+cases.tab_forget_clears_tab_first = function()
+  for name, want in pairs({ pane_theme = "default", session_theme = T2 }) do
+    real.exec({ "rm", "-rf", DIR })
+    start_watcher({ tabs = { work = { a = T1 } } })
+    fake.sessions = { tabbed("s2", "work", { "a", "c1" }) }
+    local fired
+    hooks.after_remove[DIR .. "/panes/c1"] = function()
+      fired = true
+      fake.handlers.block_created({ session_id = "s2" }, { block_id = "c1" })
+    end
+    set(name, "s2", "c1", want)
+    run_timers(fake.now + 20)
+    check(fired and pane_entry("c1") == nil, name .. ": the watcher brought back a theme that was being forgotten: " .. tostring(pane_entry("c1")))
+    want_tabs("", name)
+  end
+end
+
+-- Making the pane's entry can fail: logged once, and the pane is themed all the same. An
+-- empty pane entry (which counts as none) is left as it is.
+cases.tab_adopt_failure = function()
+  start_watcher({ tabs = { work = { a = T1, b = T2 } } })
+  fake.fail_ln = 100
+  fake.process.c1 = function(n)
+    if n <= 3 then return nil, "the terminal has no process yet" end
+    return { child = { pid = tonumber(pid_for("c1")) } }
+  end
+  open_session(tabbed("s2", "work", { "a", "c1" }))
+  check(writes_to("c1") == 1 and shows("c1", RACE_T1), "c1 was not themed")
+  check(pane_entry("c1") == nil and count_logged("Operation not permitted") == 1, "logged "
+    .. count_logged("Operation not permitted") .. " times, want 1")
+  check(#ls(DIR .. "/.tmp") == 0, "temp files left in .tmp")
+  fake.fail_ln = 0
+  real.exec({ "mkdir", "-p", DIR .. "/panes" })
+  write(DIR .. "/panes/d1", "")
+  open_session(tabbed("s3", "work", { "b", "d1" }))
+  check(writes_to("d1") == 1 and shows("d1", RACE_T2), "d1, with an empty entry, was not themed")
+end
+
+-- The last read before the write is of files only, also when the pane's own entry is gone by
+-- the second read and the tab has to be asked for: what is saved during that call wins.
+cases.tab_label_after_lookup = function()
+  start_watcher({ panes = { c1 = BIG }, tabs = { work = { a = BIG } } })
+  local asked_before
+  fake.process.c1 = function()
+    asked_before = fake.calls["view:s2"]
+    os.remove(DIR .. "/panes/c1")
+    fake.on_view = function()
+      fake.on_view = nil
+      write(tab_path("work", "a"), T2 .. "\n")
+    end
+    return { child = { pid = tonumber(pid_for("c1")) } }
+  end
+  open_session(tabbed("s2", "work", { "a", "c1" }))
+  check(asked_before == nil and fake.calls["view:s2"] == 1, "the view was asked " .. tostring(fake.calls["view:s2"]) .. " times, want 1")
+  check(writes_to("c1") == 1 and shows("c1", RACE_T2) and pane_entry("c1") == T2, "the theme saved during the call did not win")
+end
+
+-- After a reopen the color is the pane's own: a rename, a split and a server restart do
+-- not lose it, and recovery finishes.
+cases.tab_recovery_after_adoption = function()
+  start_watcher({ tabs = { work = { a = T1 } }, sessions = { work = T2 } })
+  open_session(tabbed("s2", "work", { "a", "c1" }))
+  fake.sessions[1].windows[1] = window("w1", { "renamed", "c1", "c2" })
+  fake.instance, fake.writes = "new", {}
+  load_module().watch()
+  run_timers(fake.now + 60)
+  check(writes_to("c1") == 1 and shows("c1", RACE_T1), "c1 did not get its color back")
+  check(shows("c2", RACE_T2), "c2 did not get the session's theme")
+  check(read_store().server_instance == "new", "server_instance not saved")
+end
+
 local run = cases[CASE]
 if not run then error("unknown case: " .. CASE, 0) end
 fixtures()

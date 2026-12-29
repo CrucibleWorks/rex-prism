@@ -36,7 +36,10 @@ CASES="no_prune_partial_listing no_prune_empty_listing block_created_list_error 
          cache_follows_sources sources_warning sources_problems store_warnings pick_failure empty_entry_logged_once session_label_unread notices_interleaved remote_handoff remote_handoff_fails watch_restart \
          watch_restart_freebsd watch_restart_freebsd_launch_failure watch_restart_freebsd_exit_failure watch_restart_freebsd_forward \
          tab_save_forget tab_not_usable tab_other_block tab_key_encoding tab_view_failure tab_save_failure tab_saves_together \
-         tab_session_clears tab_session_clear_failure tab_session_new_pane tab_picker"
+         tab_session_clears tab_session_clear_failure tab_session_new_pane tab_picker \
+         tab_reopen tab_precedence tab_split_no_spread tab_watcher_view_failure tab_detached_pane \
+         tab_adopt_vs_pick tab_adopt_vs_default tab_adopt_vs_session tab_forget_clears_tab_first tab_adopt_failure \
+         tab_label_after_lookup tab_recovery_after_adoption"
 if [ "${1:-}" = --list-cases ]; then
   set -f
   # shellcheck disable=SC2086  # split the list into case names, without globbing
