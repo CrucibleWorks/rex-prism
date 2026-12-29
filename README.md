@@ -58,7 +58,7 @@ Open the Rex command palette and choose an action:
 
 | Action | ID | What it does |
 | --- | --- | --- |
-| Pane: Set Theme… | `pane_theme` | Sets and remembers a theme for the focused pane, and for its tab's name when the tab has one pane. |
+| Pane: Set Theme… | `pane_theme` | Sets and remembers a theme for the focused pane, and for its tab's name when the tab has one terminal pane and no other tab in the session has that name. |
 | Session: Set Theme… | `session_theme` | Sets a theme for the session, clears its pane and tab themes, and lets new panes inherit it. |
 | Pane: Add Theme to Favorites | `pane_theme_favorite` | Adds the pane's current known theme to the favorites near the top of the picker. |
 | Pane: Remove Theme from Favorites… | `pane_theme_unfavorite` | Removes a favorite without changing any pane colors. |
@@ -114,7 +114,8 @@ See the [contribution guide](CONTRIBUTING.md) to report a bug, submit a pull req
 - App restarts do not normally clear pane colors. A Rex server restart does; the watcher tries to restore remembered themes. Colors set outside Prism are not tracked.
 - Rex themes supply 16 ANSI colors. Ghostty themes can supply a full palette; their cursor-text color is not applied.
 - A workspace closed and reopened under the same session and tab names, for example with rex-workspaces, gets its pane themes back for tabs with one terminal pane and a name no other tab in the session has. Split tabs and tabs sharing a name reopen in the session theme, if one was saved under the session name, or in default colors.
-- Prism keeps the theme of an old name. A new tab opened under that name in a session of the same name gets it; choose **Default** to forget it.
+- Prism keeps the theme of an old tab name. A new tab opened under that name in a session of the same name gets it; choose **Default** in that tab to forget it.
+- Two open sessions with one name share the themes of their tab names. A theme you reset in one can be saved again from the other, and shows up when a workspace of that name is opened later.
 - [How it works](docs/how-it-works.md) covers the store, watcher, installer, and troubleshooting. [Rex notes](docs/rex-notes.md) explains the relevant Rex behavior. See also the [changelog](CHANGELOG.md).
 
 ## License
