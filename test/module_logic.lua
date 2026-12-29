@@ -4054,6 +4054,7 @@ cases.tab_restart_queued = function()
   check(shows("b1", RACE_T2) and pane_entry("b1") == nil, "a restored pane took its tab's theme")
   for _, id in ipairs{ "b1", "b2", "c1" } do check(writes_to(id) == 1, id .. " was painted " .. writes_to(id) .. " times") end
   check(read_store().server_instance == "inst-1", "server_instance not saved")
+  want_tabs("home/a=rex:t1 home/b=rex:t1 work/a=rex:t1", "a restored pane's tab keeps its entry")
 end
 
 local run = cases[CASE]
