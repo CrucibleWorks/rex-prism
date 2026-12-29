@@ -2908,16 +2908,27 @@ cases.tab_save_forget = function()
   end
 end
 
+-- Puts a floating terminal over a tab of a session (rex-workspaces' window is one).
+local function float_over(session, w, id)
+  local layers = session.windows[w].layers
+  layers[#layers + 1] = { kind = "floating", blocks = { term(id) } }
+  return session
+end
+
 -- A tab that cannot be told apart by name, or holds more than one terminal, is not
--- remembered by name. An entry under its name is not changed; only default in a split tab
--- forgets it, since a split tab should have none.
+-- remembered by name, and a floating terminal has no tab. An entry under the tab's name is
+-- not changed; only default in a split tab forgets it, since a split tab should have none.
 cases.tab_not_usable = function()
-  local floating = tabbed("s1", "work", { "a", "b1" })
-  floating.windows[1].layers[2] = { kind = "floating", blocks = { term("b2") } }
+  local no_kind = tabbed("s1", "work", { "a", "b1" })
+  no_kind.windows[1].layers[2] = { blocks = { term("b2") } }
   local function broken(windows) return { session_id = "s1", label = "work", windows = windows, blocks = { term("b1") } } end
   local rows = {
     ["a split tab"] = tabbed("s1", "work", { "a", "b1", "b2" }),
-    ["a second terminal in another layer"] = floating,
+    ["a split tab under a floating terminal"] = float_over(tabbed("s1", "work", { "a", "b1", "b2" }), 1, "f1"),
+    ["a second terminal in a layer without a kind"] = no_kind,
+    ["a floating terminal"] = float_over(tabbed("s1", "work", { "a", "b2" }), 1, "b1"),
+    ["a floating terminal over a split tab"] = float_over(tabbed("s1", "work", { "a", "b2", "b3" }), 1, "b1"),
+    ["a floating terminal alone in a tab"] = float_over(tabbed("s1", "work", { "a" }), 1, "b1"),
     ["two tabs with one name"] = tabbed("s1", "work", { "a", "b1" }, { "a", "b2" }),
     ["a split tab with the name of another"] = tabbed("s1", "work", { "a", "b1", "b2" }, { "a", "b3" }),
     ["a second tab of the name without a terminal"] = tabbed("s1", "work", { "a", "b1" }, { "a", NOTE }),
@@ -2933,6 +2944,9 @@ cases.tab_not_usable = function()
     ["layers that are no list"] = broken({ { window_id = "w1", label = "a", layers = 5 } }),
     ["a layer without blocks"] = broken({ { window_id = "w1", label = "a", layers = { 1, {}, { blocks = "x" }, { blocks = { 2 } } } } }),
   }
+  local split = {
+    ["a split tab"] = true, ["a split tab under a floating terminal"] = true, ["a second terminal in a layer without a kind"] = true,
+  }
   for what, session in pairs(rows) do
     real.exec({ "rm", "-rf", DIR })
     write_store({ sources = sources(), tabs = { work = { a = BIG } } })
@@ -2940,7 +2954,7 @@ cases.tab_not_usable = function()
     load_module().setup()
     for _, theme in ipairs{ T1, "default" } do
       local res = set("pane_theme", "s1", "b1", theme)
-      local forgets = theme == "default" and (what == "a split tab" or what == "a second terminal in another layer")
+      local forgets = theme == "default" and split[what] or false
       check(res.applied == theme and res.tab == (forgets and "a" or nil) and res.warning == nil,
         what .. ", " .. theme .. ": " .. tostring(res.tab) .. ", " .. tostring(res.warning))
       check((read_store().panes or {}).b1 == (theme == T1 and T1 or nil), what .. ": the pane entry is not what " .. theme .. " leaves")
@@ -3929,6 +3943,117 @@ cases.tab_pane_events_detached = function()
   want_tabs("other/a=rex:t1 work/a=rex:t1")
   check(#fake.logs == 0, "logged: " .. tostring(fake.logs[1]))
   check(#fake.timers == 0, "a timer is left")
+end
+
+-- A split is seen on the first view that shows it, also while the batch still waits for a
+-- pane that never shows up: the colored pane can be closed before that wait is over.
+cases.tab_split_detached_delays = function()
+  start_watcher({}, tabbed("s1", "work", { "a", "b1" }))
+  set("pane_theme", "s1", "b1", T1)
+  local s = fake.sessions[1]
+  s.blocks = { term("d1") }
+  fake.handlers.block_created({ session_id = "s1" }, { block_id = "d1" })
+  run_timers(fake.now + 0.3)
+  table.insert(s.windows[1].layers[1].blocks, term("b2"))
+  fake.handlers.block_created({ session_id = "s1" }, { block_id = "b2" })
+  run_timers(fake.now + 1)
+  want_tabs("", "split, while the detached pane is waited for")
+  close_pane("s1", 1, 1)
+  want_tabs("", "the plain pane that is left")
+end
+
+-- Floating terminals ----------------------------------------------------------------------
+
+-- Opens a floating terminal over a tab, as the server announces it.
+local function open_float(session_id, w, id)
+  float_over(find_session(session_id), w, id)
+  fake.handlers.block_created({ session_id = session_id }, { block_id = id })
+  run_timers(fake.now + 2)
+end
+
+-- The workspaces window floats over the active tab. The tab under it keeps its entry when
+-- Save & Close is chosen there: the session is destroyed with the window, or just after it.
+cases.tab_float_save_close = function()
+  for _, first in ipairs{ false, true } do
+    real.exec({ "rm", "-rf", DIR })
+    fake.writes = {}
+    start_watcher({}, tabbed("s1", "work", { "a", "b1" }, { "b", "b2" }))
+    set("pane_theme", "s1", "b1", T1)
+    set("pane_theme", "s1", "b2", T2)
+    open_float("s1", 1, "f1")
+    want_tabs("work/a=rex:t1 work/b=rex:t2", "with the window open")
+    if first then fake.sessions[1].windows[1].layers[2] = nil else fake.sessions = {} end
+    fake.handlers.block_closed({ session_id = "s1" }, { block_id = "f1" })
+    run_timers(fake.now + 0.1)
+    fake.sessions = {}
+    run_timers(fake.now + 1)
+    open_session(tabbed("s2", "work", { "a", "c1" }, { "b", "c2" }))
+    check(shows("c1", RACE_T1) and shows("c2", RACE_T2), "a tab lost its theme, window closed first: " .. tostring(first))
+  end
+end
+
+-- A tab with one tiled terminal is usable whatever floats over it: a pick is saved for it,
+-- a reopened one is adopted, and the watcher keeps it in step. The floating terminal itself
+-- gets its session's theme, never the tab's, and its own theme is not the tab's.
+cases.tab_float_usable = function()
+  local s = float_over(float_over(tabbed("s1", "work", { "a", "b1" }), 1, "f1"), 1, "f2")
+  start_watcher({ panes = { b1 = T1, f1 = BIG } }, s)
+  want_tabs("work/a=rex:t1", "the watcher's start")
+  check(set("pane_theme", "s1", "b1", T2).tab == "a", "the pick was not saved for the tab")
+  want_tabs("work/a=rex:t2", "a pick")
+  check(set("pane_theme", "s1", "f2", T1).tab == nil, "the floating terminal's pick names a tab")
+  want_tabs("work/a=rex:t2", "a pick in the floating terminal")
+  check(set("pane_theme", "s1", "b1", "default").tab == "a", "default did not forget the tab")
+  want_tabs("", "default")
+  fake.sessions = {}
+  write(DIR .. "/sessions/work", BIG .. "\n")
+  write(tab_path("work", "a"), T1 .. "\n")
+  write(tab_path("work", "b"), T1 .. "\n")
+  open_session(float_over(float_over(tabbed("s2", "work", { "a", "c1" }, { "b" }), 1, "g1"), 2, "g2"))
+  check(shows("c1", RACE_T1) and pane_entry("c1") == T1, "the tab's terminal did not adopt its theme")
+  for _, id in ipairs{ "g1", "g2" } do
+    check(shows(id, BIG_BG) and pane_entry(id) == nil, id .. ", floating, owns " .. tostring(pane_entry(id)))
+    never_shown(id, RACE_T1)
+  end
+  want_tabs("work/a=rex:t1 work/b=rex:t1", "after the reopen")
+end
+
+-- Two tiled terminals are a split, also under a floating one. A floating terminal that
+-- appears is in the view like any other: one look is enough.
+cases.tab_float_split = function()
+  start_watcher({}, tabbed("s1", "work", { "a", "b1" }))
+  set("pane_theme", "s1", "b1", T1)
+  float_over(fake.sessions[1], 1, "b9")
+  write(DIR .. "/panes/b9", BIG .. "\n") -- its own entry: no view is needed to theme it
+  fake.calls = {}
+  fake.handlers.block_created({ session_id = "s1" }, { block_id = "b9" })
+  run_timers(fake.now + 20)
+  check(fake.calls["view:s1"] == 1, "the view was asked " .. tostring(fake.calls["view:s1"]) .. " times, want 1")
+  want_tabs("work/a=rex:t1", "a floating terminal")
+  split_pane("s1", 1, "b2")
+  want_tabs("", "split under it")
+end
+
+-- A pane announced while the watcher starts is new, although the start listing has it: a
+-- workspace being opened, or a tab opened in a restored session, uses its tab's theme. One
+-- that no event named is restored.
+cases.tab_restart_queued = function()
+  local fired
+  fake.on_status = function()
+    fake.on_status = nil
+    fired = true
+    fake.handlers.session_created({}, { session = { session_id = "s2", label = "work" } })
+    fake.handlers.block_created({ session_id = "s1" }, { block_id = "b2" })
+  end
+  start_watcher({ server_instance = "old", tabs = { work = { a = T1 }, home = { a = T1, b = T1 } }, sessions = { work = T2, home = T2 } },
+    tabbed("s1", "home", { "a", "b1" }, { "b", "b2" }), tabbed("s2", "work", { "a", "c1" }))
+  run_timers(fake.now + 60)
+  check(fired, "nothing was announced while the watcher started")
+  check(shows("c1", RACE_T1) and pane_entry("c1") == T1, "the announced session did not use its tab")
+  check(shows("b2", RACE_T1) and pane_entry("b2") == T1, "the announced pane did not use its tab")
+  check(shows("b1", RACE_T2) and pane_entry("b1") == nil, "a restored pane took its tab's theme")
+  for _, id in ipairs{ "b1", "b2", "c1" } do check(writes_to(id) == 1, id .. " was painted " .. writes_to(id) .. " times") end
+  check(read_store().server_instance == "inst-1", "server_instance not saved")
 end
 
 local run = cases[CASE]

@@ -108,7 +108,9 @@
 -- restart brought the pane back, see Server restarts), then its session's id, then its
 -- session's label, then nothing.
 -- Usable tab: the session and the tab both have a label, the tab holds exactly one
--- terminal block (over all its layers), and no other tab of the session has its label.
+-- terminal block, and no other tab of the session has its label. Floating terminals do not
+-- count: they have no tab, and a tab is neither split nor changed by one over it (the
+-- rex-workspaces window is one).
 -- Then the two labels say which pane is meant. In any other tab a pane's theme is not
 -- remembered by label, and a tab entry is not used. A tab that is split loses its entry
 -- (see Auto-apply), since the pane that is left later may be another one; a tab reopened
@@ -231,9 +233,12 @@
 --     terminal block gets its remembered theme by the precedence above, but never
 --     its tab's: a block that took its theme from its tab has it as its own entry, so a
 --     tab entry without one is another block's (a block with nothing remembered is left
---     alone). The late checks below do the same. Sessions the
---     server restores after the watcher started are announced as new and are
---     themed like any new session, by their tabs too. The watcher may start while the server is still
+--     alone). The late checks below do the same. A block whose creation, or whose
+--     session's, was announced while the watcher was starting is new, although the first
+--     listing has it. Sessions the server restores after the watcher started are announced
+--     as new and are themed like any new session, by their tabs too. A workspace opened
+--     before the watcher runs is not told from a restored session, so it reopens without
+--     its tabs' themes that time; their entries stay. The watcher may start while the server is still
 --     restoring (it starts as soon as the socket appears), so it also lists
 --     the server again 3 s and 10 s later and themes any block it has not
 --     seen. The new instance is saved only when all of that is done (every
@@ -1121,12 +1126,15 @@ local function named(label) return type(label) == "string" and label ~= "" and l
 
 local function list_of(v) return type(v) == "table" and v or {} end
 
--- The blocks of a window of a view, over all its layers.
-local function window_blocks(window)
+-- The blocks of a window of a view, over all its layers, or without the floating ones
+-- (tiled_only; a layer that does not say what it is counts as tiled).
+local function window_blocks(window, tiled_only)
   local blocks = {}
   for _, layer in ipairs(list_of(list_of(window).layers)) do
-    for _, b in ipairs(list_of(list_of(layer).blocks)) do
-      if type(b) == "table" then blocks[#blocks + 1] = b end
+    if not (tiled_only and list_of(layer).kind == "floating") then
+      for _, b in ipairs(list_of(list_of(layer).blocks)) do
+        if type(b) == "table" then blocks[#blocks + 1] = b end
+      end
     end
   end
   return blocks
@@ -1134,8 +1142,9 @@ end
 
 -- The tabs of a view whose names say which tab is meant, as a list of { session = <session
 -- label>, label = <tab label>, terminals = { <block id>, ... } }: the session and the tab
--- have a name, and no other tab of the session has the same one. A view without that, or
--- without windows, has none; that is never an error.
+-- have a name, and no other tab of the session has the same one. A floating terminal is in
+-- no tab: it only covers one for a while (rex-workspaces' window does). A view without that,
+-- or without windows, has none; that is never an error.
 local function named_tabs(view)
   local tabs, count = {}, {}
   local session = named(view.label)
@@ -1149,7 +1158,7 @@ local function named_tabs(view)
     local label = named(list_of(w).label)
     if label and count[label] == 1 then
       local tab = { session = session, label = label, terminals = {} }
-      for _, b in ipairs(window_blocks(w)) do
+      for _, b in ipairs(window_blocks(w, true)) do
         if b.creator_name == TERMINAL then tab.terminals[#tab.terminals + 1] = b.block_id or false end
       end
       tabs[#tabs + 1] = tab
@@ -1868,17 +1877,19 @@ local function sync_tab(block_id, tab)
   if err then rex.log("warn", "pane-theme: the theme of tab " .. tab.label .. " is not kept in step: " .. err) end
 end
 
--- Brings the entries of a view's tabs in step. A tab whose name another one has, or one
--- without a terminal, is left alone.
-local function sync_view(view)
+-- The two halves of bringing the entries of a view's tabs in step: a split tab loses its
+-- entry, and a tab with one terminal gets that one's. A tab whose name another one has, or
+-- one without a terminal, is left alone.
+local function forget_split_tabs(view)
   for _, tab in ipairs(named_tabs(view)) do
-    if #tab.terminals > 1 then
-      local path = entry_path(STORE_DIR, "tabs", tab)
-      local err = path and drop_value(path)
-      if err then rex.log("warn", "pane-theme: " .. err) end
-    elseif tab.terminals[1] then
-      sync_tab(tab.terminals[1], tab)
-    end
+    local path = #tab.terminals > 1 and entry_path(STORE_DIR, "tabs", tab)
+    local err = path and drop_value(path)
+    if err then warn_once("split " .. path, err) end
+  end
+end
+local function copy_to_tabs(view)
+  for _, tab in ipairs(named_tabs(view)) do
+    if #tab.terminals == 1 and tab.terminals[1] then sync_tab(tab.terminals[1], tab) end
   end
 end
 
@@ -1915,7 +1926,8 @@ local function sync_session(session_id, shown, key)
     end
     if key and latest[key] == turn then latest[key] = nil end
     if ready then
-      sync_view(view)
+      forget_split_tabs(view)
+      copy_to_tabs(view)
     elseif not rpc_gone(err) then
       sync_failed(session_id, err or "the server's view never showed the change")
     end
@@ -1926,12 +1938,15 @@ end
 -- Panes that appeared or closed, by session: { [block id] = { created, left } }, the last
 -- event of each. A burst (a workspace opened or closed) is one timer and one pass over the
 -- first view that shows every change. Each pane is waited for READY_TRIES times and then
--- left out: a detached one never shows up, and one that was closed and is back stays.
+-- left out: a detached one never shows up, and one that was closed and is back stays. Only
+-- the copying waits: a split is taken from every view on the way, since the pane whose
+-- theme the tab has can be closed before the wait is over.
 local changed_panes = {}
 
 local function sync_panes(session_id)
   local panes = changed_panes[session_id]
   local view, err = view_to_sync(session_id)
+  if view then forget_split_tabs(view) end
   local there, waiting = {}, false
   for _, w in ipairs(list_of(view and view.windows)) do
     for _, b in ipairs(window_blocks(w)) do
@@ -1947,7 +1962,7 @@ local function sync_panes(session_id)
     return
   end
   changed_panes[session_id] = nil
-  if view then sync_view(view) elseif not rpc_gone(err) then sync_failed(session_id, tostring(err)) end
+  if view then copy_to_tabs(view) elseif not rpc_gone(err) then sync_failed(session_id, tostring(err)) end
 end
 
 -- A pane that appeared can only take an entry away (from a tab it splits), so without any
@@ -2056,6 +2071,7 @@ end
 -- so that a restart recovery counts them; also when the restart check was given up.
 local started = false
 local pending = {}
+local announced = {} -- the session and block ids whose creation is among them
 
 local function start_events()
   started = true
@@ -2096,7 +2112,8 @@ local function check_server(snapshot, instance, left)
         skipped = skipped + 1
       elseif b.terminal then
         count = count + 1
-        start_apply(b.session_id, b.block_id, true)
+        -- Listed, but announced while the watcher was starting: it is new.
+        start_apply(b.session_id, b.block_id, not (announced[b.session_id] or announced[b.block_id]))
       end
     end
     rex.log("info", "pane-theme: the server restarted (instance " .. instance .. "); re-applying remembered themes to "
@@ -2160,7 +2177,12 @@ function M.watch()
       busy = busy + 1
       classify_new(ctx.session_id, ev.block_id, READY_TRIES, queued)
     end
-    if started then handle(false) else pending[#pending + 1] = function() handle(true) end end
+    if started then
+      handle(false)
+    else
+      announced[ev.block_id] = true
+      pending[#pending + 1] = function() handle(true) end
+    end
   end)
   -- A session's first block is created before this script hears about the session,
   -- so session_created covers it. It is also all a restored session announces.
@@ -2171,7 +2193,12 @@ function M.watch()
       busy = busy + 1
       theme_new_blocks(session.session_id, READY_TRIES, queued)
     end
-    if started then handle(false) else pending[#pending + 1] = function() handle(true) end end
+    if started then
+      handle(false)
+    else
+      announced[session.session_id] = true
+      pending[#pending + 1] = function() handle(true) end
+    end
   end)
   -- What changes the names a pane's theme is remembered by (see sync_session).
   local function on_change(event, watch_for)
