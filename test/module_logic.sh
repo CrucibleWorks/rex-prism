@@ -41,7 +41,11 @@ CASES="no_prune_partial_listing no_prune_empty_listing block_created_list_error 
          tab_adopt_vs_pick tab_adopt_vs_default tab_adopt_vs_session tab_adopt_creates_only tab_adopt_keeps_other_choice tab_forget_clears_tab_first tab_adopt_failure \
          tab_label_after_lookup tab_recovery_after_adoption \
          tab_sync_start tab_sync_rename tab_sync_session_rename tab_sync_split_closed tab_sync_vs_pick tab_sync_vs_default \
-         tab_sync_vs_session tab_sync_keeps_other_choice tab_forget_clears_tab_last tab_sync_unreadable tab_sync_view_failure tab_sync_remote tab_sync_queued"
+         tab_sync_vs_session tab_sync_keeps_other_choice tab_forget_clears_tab_last tab_sync_unreadable tab_sync_view_failure tab_sync_remote tab_sync_queued \
+         tab_split_forgets tab_split_default tab_split_default_alone tab_split_colored_closed tab_split_reopened \
+         tab_restart_same_name tab_restart_old_name tab_restart_unread_name tab_restart_late \
+         tab_take_back_pane tab_take_back_tab tab_adopt_changed tab_session_late_pane tab_session_listing_fails \
+         tab_pane_events_storm tab_pane_events_last_wins tab_pane_events_detached"
 if [ "${1:-}" = --list-cases ]; then
   set -f
   # shellcheck disable=SC2086  # split the list into case names, without globbing

@@ -102,20 +102,24 @@
 -- (below), the tab; Session: Set Theme remembers the session by id and, when it has one,
 -- by label, and forgets the entries of that session's blocks (it just recolored them) and
 -- every tab entry under its label. Choosing "default" forgets the entry (for a block: its
--- own and its usable tab's; for a session: its id, its label, its label's tabs and its
--- blocks' entries).
--- Precedence for a pane: its own entry, then its tab's (a usable one), then its
--- session's id, then its session's label, then nothing.
+-- own and its tab's, unless another tab of the session has the same label; for a session:
+-- its id, its label, its label's tabs and its blocks' entries).
+-- Precedence for a pane: its own entry, then its tab's (a usable one, and not when a server
+-- restart brought the pane back, see Server restarts), then its session's id, then its
+-- session's label, then nothing.
 -- Usable tab: the session and the tab both have a label, the tab holds exactly one
 -- terminal block (over all its layers), and no other tab of the session has its label.
--- Then the two labels say which pane is meant. In any other tab the tab entries are
--- neither read nor written, so a split tab never spreads one pane's color, and a tab
--- reopened split takes its session's theme.
+-- Then the two labels say which pane is meant. In any other tab a pane's theme is not
+-- remembered by label, and a tab entry is not used. A tab that is split loses its entry
+-- (see Auto-apply), since the pane that is left later may be another one; a tab reopened
+-- split takes its session's theme.
 -- Ids and labels: a session id and a block id survive a Rex server restart and
 -- a rename, so those entries follow the session when its label changes. The label
 -- entries, the session's and the tabs', are the keys rex-workspaces needs, because it
 -- opens a NEW session (new ids) with the workspace's session and tab names each time.
--- Sessions that share a label share its theme and its tabs' themes. Renaming a session
+-- Sessions that share a label share its theme and its tabs' themes: with two of them open,
+-- a tab's entry forgotten in one is saved again by a pane of the other, and a workspace
+-- opened later under that name gets it (panes that are open do not). Renaming a session
 -- does not carry its own label entry over; the watcher saves the tab entries again under
 -- a new session or tab name (see Auto-apply) and leaves the old name's, so a new tab
 -- opened under a remembered name gets that theme.
@@ -133,10 +137,12 @@
 -- lock. Two writers on different entries cannot affect each other; on the same
 -- entry the later rename wins. Pane: Set Theme writes the block's entry, then the tab's;
 -- "default" clears the tab's, the block's, and the tab's again (see remember_pane), and a
--- tab that fails, or cannot be told, is a warning: the block's entry stands. Session: Set
--- Theme writes its session entries first, then forgets its label's tab entries, its
--- blocks' and the tabs' again, each as its own file operation, in that order,
--- before it colors any pane; a label too long to store is skipped (the id holds the
+-- tab that fails, or cannot be told, is a warning: the block's entry stands. A tab renamed
+-- just while "default" runs can keep the theme under its new name. Session: Set Theme
+-- forgets its label's tab entries and only then lists the blocks it is for, so one that
+-- opens meanwhile and takes its tab's old theme is among them. Then it writes its session
+-- entries, and forgets the tab entries, its blocks' and the tabs' again, each as its own
+-- file operation, in that order, before it colors any pane; a label too long to store is skipped (the id holds the
 -- theme, and the action's result has a warning saying so), and so is one that cannot
 -- be read. Both Set Theme actions then color each pane from its process lookup, which
 -- can take a while, and another action can run meanwhile: right before each write
@@ -146,6 +152,9 @@
 -- written, and listed in the result's skipped, and one whose entry cannot be read is
 -- not written and fails the action (see observe; "default" is not a durable choice).
 -- What remains between that read and the write is uncoordinated: no lock, by design.
+-- The watcher takes back an entry it made itself (see adopt and sync_tab) by moving it to
+-- .tmp/ and reading it there; one that is another choice goes back, unless a newer one is
+-- in its place (see take_back).
 -- These steps are not one transaction: a process killed in the middle can leave some
 -- entries old, and running the action again settles them. A temp file is left in
 -- .tmp/ only by a writer killed between its write and its rename; a process's first
@@ -172,9 +181,10 @@
 -- that theme: a tab's when a workspace is opened again, else its session's. A theme that
 -- comes from the tab becomes the block's own entry first, so the pane keeps it when it is
 -- renamed, split or restarted later. The watcher also keeps the tab entries in step: at
--- its start, and when a tab or a session is renamed or a block is closed, each usable tab
--- whose block has its own entry gets the same theme. A tab whose block has none is left
--- alone. The configuration file is never sent events, so this runs as a
+-- its start, and when a tab or a session is renamed or a block appears or closes, each
+-- usable tab whose block has its own entry gets the same theme, and a split tab with a
+-- label of its own loses its entry. A usable tab whose block has none is left alone.
+-- The configuration file is never sent events, so this runs as a
 -- separate process. On macOS, a launchd agent keeps one `rex do --all` watcher
 -- (M.watch below) alive:
 --   plist:    ~/Library/LaunchAgents/local.rex.pane-theme-watch.plist
@@ -218,10 +228,12 @@
 -- instance_id (server.status; a new server process has a new one) and compares
 -- it with the store's server-instance.
 --   * Different, or none saved yet: the server restarted. Every existing
---     terminal block gets its remembered theme by the precedence above (a block
---     with nothing remembered is left alone). Sessions the
+--     terminal block gets its remembered theme by the precedence above, but never
+--     its tab's: a block that took its theme from its tab has it as its own entry, so a
+--     tab entry without one is another block's (a block with nothing remembered is left
+--     alone). The late checks below do the same. Sessions the
 --     server restores after the watcher started are announced as new and are
---     themed the same way. The watcher may start while the server is still
+--     themed like any new session, by their tabs too. The watcher may start while the server is still
 --     restoring (it starts as soon as the socket appears), so it also lists
 --     the server again 3 s and 10 s later and themes any block it has not
 --     seen. The new instance is saved only when all of that is done (every
@@ -245,8 +257,8 @@
 -- ids, an undone session_destroyed brings the session back with its id, and a
 -- server stop closes every block although the sessions come back with their
 -- ids. An entry of a closed pane costs a small file and is never used.
--- A block you reset with Pane: Set Theme to "default" drops its own entry and its tab's,
--- so after a server restart it takes its session's theme.
+-- A block you reset with Pane: Set Theme to "default" drops its own entry, so after a
+-- server restart it takes its session's theme.
 
 local HOME = os.getenv("HOME") or ""
 local TERMINAL = "com.superlogical.terminal"
@@ -587,22 +599,28 @@ local function put_value(path, value)
   return nil
 end
 
--- Like put_value, but never replaces a file: ln fails when there is one at path, so what
--- another process saved there meanwhile stays. Returns whether it made the file, and an
--- error message when it did not although there is none.
-local function create_value(path, value)
-  local dir = path:match("^(.*)/[^/]*$")
-  local tmp, err = write_temp(dir, value)
-  if not tmp then return false, err end
-  local r, lerr = rex.exec({ "ln", tmp, path })
+-- Puts the file tmp at path as well, unless there is one: ln fails then, so what another
+-- process saved there meanwhile stays. Returns whether it did, and an error message when it
+-- did not although there is none.
+local function link_new(tmp, path)
+  local r, err = rex.exec({ "ln", tmp, path })
   if not (r and r.ok) and not exists(path) then
-    rex.exec({ "mkdir", "-p", dir })
-    r, lerr = rex.exec({ "ln", tmp, path })
+    rex.exec({ "mkdir", "-p", (path:match("^(.*)/[^/]*$")) })
+    r, err = rex.exec({ "ln", tmp, path })
   end
-  os.remove(tmp)
   if r and r.ok then return true end
   if exists(path) then return false end
-  return false, "cannot save " .. path .. ": " .. tostring(lerr or r.stderr:gsub("%s+$", ""))
+  return false, "cannot save " .. path .. ": " .. tostring(err or r.stderr:gsub("%s+$", ""))
+end
+
+-- Like put_value, but never replaces a file. Returns as link_new.
+local function create_value(path, value)
+  local tmp, err = write_temp(path:match("^(.*)/[^/]*$"), value)
+  if not tmp then return false, err end
+  local made
+  made, err = link_new(tmp, path)
+  os.remove(tmp)
+  return made, err
 end
 
 -- Removes the file at path; one that is not there is fine. Returns nil or an error message.
@@ -610,6 +628,27 @@ local function drop_value(path)
   local ok, err = os.remove(path)
   if ok or no_such_file(err) then return nil end
   return "cannot forget " .. path .. ": " .. tostring(err)
+end
+
+-- Removes the file at path only when it holds value, which this process put there. Another
+-- process can replace it at any moment, so it is moved aside first and then read: what is
+-- not value goes back, unless a still newer one is there by then. Returns nil or an error
+-- message.
+local function take_back(path, value)
+  local tmp = TMP_DIR .. "/" .. unique_name()
+  local ok, err = os.rename(path, tmp)
+  if not ok then
+    if no_such_file(err) then return nil end
+    return "cannot forget " .. path .. ": " .. tostring(err)
+  end
+  if read_entry(tmp) ~= value then
+    local _, lerr = link_new(tmp, path)
+    if lerr then -- no ln: a rename would replace a newer one, but there was none just now
+      ok, err = os.rename(tmp, path)
+      return not ok and "cannot put back " .. path .. ": " .. tostring(err) or nil
+    end
+  end
+  return drop_value(tmp)
 end
 
 -- Decodes the legacy file. Returns the document, or nil and an error message.
@@ -791,12 +830,16 @@ local function remember(kind, key, value)
   return put_value(path, value)
 end
 
--- Forgets every tab entry of a session label (the label can be stored). Returns nil or an
--- error message; the first file that cannot be removed stops the rest.
+-- Whether any tab has, or had, an entry.
+local function has_tabs() return is_dir(STORE_DIR .. "/tabs") end
+
+-- Forgets every tab entry of a session label (one too long to store has none). Returns nil
+-- or an error message; the first file that cannot be removed stops the rest.
 local function forget_tabs(label)
   local serr = ensure_store()
   if serr then return serr end
   local dir = tabs_dir(STORE_DIR, label)
+  if not dir then return nil end
   local f, ferr = io.open(dir, "rb")
   if f then f:close() elseif no_such_file(ferr) then return nil end
   local r, err = rex.exec({ "ls", "-1", dir })
@@ -1089,12 +1132,11 @@ local function window_blocks(window)
   return blocks
 end
 
--- The tabs of a view a theme can be remembered for, by the names a reopened workspace
--- brings back: { [block id] = { session = <session label>, label = <tab label> } }. The
--- session and the tab have a name, no other tab of the session has the same one, and the
--- tab holds exactly one terminal (block id), so the names say which pane is meant. A view
--- without that, or without windows, has none; that is never an error.
-local function usable_tabs(view)
+-- The tabs of a view whose names say which tab is meant, as a list of { session = <session
+-- label>, label = <tab label>, terminals = { <block id>, ... } }: the session and the tab
+-- have a name, and no other tab of the session has the same one. A view without that, or
+-- without windows, has none; that is never an error.
+local function named_tabs(view)
   local tabs, count = {}, {}
   local session = named(view.label)
   if not session then return tabs end
@@ -1104,15 +1146,34 @@ local function usable_tabs(view)
     if label then count[label] = (count[label] or 0) + 1 end
   end
   for _, w in ipairs(windows) do
-    local label, terminals = named(list_of(w).label), {}
-    for _, b in ipairs(window_blocks(w)) do
-      if b.creator_name == TERMINAL then terminals[#terminals + 1] = b end
-    end
-    if label and count[label] == 1 and #terminals == 1 and terminals[1].block_id then
-      tabs[terminals[1].block_id] = { session = session, label = label }
+    local label = named(list_of(w).label)
+    if label and count[label] == 1 then
+      local tab = { session = session, label = label, terminals = {} }
+      for _, b in ipairs(window_blocks(w)) do
+        if b.creator_name == TERMINAL then tab.terminals[#tab.terminals + 1] = b.block_id or false end
+      end
+      tabs[#tabs + 1] = tab
     end
   end
   return tabs
+end
+
+-- The tab of named_tabs that holds a terminal, and whether it is split (holds more than one).
+local function tab_of(view, block_id)
+  for _, tab in ipairs(named_tabs(view)) do
+    for _, id in ipairs(tab.terminals) do
+      if id == block_id then return tab, #tab.terminals > 1 end
+    end
+  end
+  return nil
+end
+
+-- The tab a theme of the block can be remembered for, by the names a reopened workspace
+-- brings back, or nil: one of named_tabs that holds this terminal and no other, so the
+-- names say which pane is meant. A split tab has no entry.
+local function usable_tab(view, block_id)
+  local tab, split = tab_of(view, block_id)
+  return not split and tab or nil
 end
 
 -- The session's label, or nil when it has none; nil and an error message when it
@@ -1138,7 +1199,7 @@ local function current_in(ctx, with_pane)
     local id = lookup("panes", ctx.block_id)
     if id then return id, "pane" end
     read_view()
-    local tab = view and usable_tabs(view)[ctx.block_id]
+    local tab = view and usable_tab(view, ctx.block_id)
     id = tab and lookup("tabs", tab)
     if id then return id, "tab" end
   end
@@ -1354,8 +1415,9 @@ local M = {}
 
 -- Remembered themes --------------------------------------------------
 
--- Remembers (or, for "default", forgets) a theme for one block and, when it is in a
--- usable tab (tab, see usable_tabs; else nil), for that tab. The block comes first, and
+-- Remembers (or, for "default", forgets) a theme for one block and for its tab (tab: the
+-- one usable_tab gives, for "default" a split one of tab_of too, which should have no entry;
+-- nil for none). The block comes first, and
 -- the tab only follows a block that was saved. Forgetting clears the tab before and after
 -- the block: the first lets a watcher that is adopting the tab's theme see the change (see
 -- adopt), the second removes what one that is copying the block's entry to the tab wrote
@@ -1472,8 +1534,9 @@ local function terminal_blocks(session_id)
 end
 
 -- The theme id remembered for a block, or nil when none is. Precedence: the block's
--- own entry, then its tab's (a usable one, see usable_tabs), then its session's id, then
--- its session's label. place is what the server said of where the block is, when that is
+-- own entry, then its tab's (see usable_tab), then its session's id, then its session's
+-- label. A block that was there before a server restart (restored) has no tab: it owns the
+-- theme it took from one (see adopt), so a tab's entry can only be another pane's. place is what the server said of where the block is, when that is
 -- already known, so no call is made: { label, tab }, each nil when it has none; when place
 -- is nil and needed, it is asked for. The second value is the place as known after the
 -- call; the fourth is "tab" when the tab's entry decided. Returns nil, the place, an error
@@ -1481,7 +1544,7 @@ end
 -- cannot be read, or the session cannot be read ("closed" when the server says it does not
 -- exist). That is not "nothing remembered", and never a reason to fall back to a lower
 -- entry (the session's id included, when the tab is unknown): the caller tries again.
-local function remembered_id(session_id, block_id, place)
+local function remembered_id(session_id, block_id, place, restored)
   local serr = ensure_store()
   if serr then return nil, place, serr end
   local function entry(kind, key)
@@ -1489,19 +1552,29 @@ local function remembered_id(session_id, block_id, place)
     if not path then return nil end
     return read_entry(path)
   end
-  local id, err = entry("panes", block_id)
-  if id or err then return id, place, err end
-  if place == nil then
+  -- Sets place when it is not known. Returns nil, or an error message and "closed" or nil.
+  local function find_place()
+    if place then return nil end
     local view, verr = session_view(session_id)
-    if verr then return nil, nil, "cannot read the session's name: " .. verr, rpc_gone(verr) and "closed" or nil end
-    place = view and { label = named(view.label), tab = usable_tabs(view)[block_id] } or {} -- a detached block has no tab
+    if verr then return "cannot read the session's name: " .. verr, rpc_gone(verr) and "closed" or nil end
+    view = view or {}
+    place = { label = named(view.label), tab = not restored and usable_tab(view, block_id) or nil } -- a detached block has no tab
   end
-  if place.tab then
-    id, err = entry("tabs", place.tab)
-    if id or err then return id, place, err, id and "tab" or nil end
+  local id, err, how = entry("panes", block_id)
+  if id or err then return id, place, err end
+  if not restored then
+    err, how = find_place()
+    if err then return nil, nil, err, how end
+    if place.tab then
+      id, err = entry("tabs", place.tab)
+      if id or err then return id, place, err, id and "tab" or nil end
+    end
   end
   id, err = entry("session_ids", session_id)
-  if id or err or not place.label then return id, place, err end
+  if id or err then return id, place, err end
+  err, how = find_place()
+  if err then return nil, nil, err, how end
+  if not place.label then return nil, place end
   id, err = entry("sessions", place.label)
   return id, place, err
 end
@@ -1523,8 +1596,8 @@ local function adopt(block_id, tab, id)
   end
   if not made then return false end
   if read_entry(entry_path(STORE_DIR, "tabs", tab)) == id then return true end
-  if read_entry(path) == id then
-    err = drop_value(path)
+  if read_entry(path) == id then -- looked at first, so that another choice is not moved without need
+    err = take_back(path, id)
     if err then rex.log("warn", "pane-theme: " .. err) end
   end
   return false
@@ -1533,13 +1606,13 @@ end
 -- remembered_id, with a theme the tab decides made the block's own first. An entry that
 -- changed meanwhile is looked up again; the last time it is taken as it is, which also
 -- covers an empty entry file (it counts as none, but is not replaced).
-local function decide(session_id, block_id, place)
+local function decide(session_id, block_id, place, restored)
   for _ = 1, 2 do
     local id, err, how
-    id, place, err, how = remembered_id(session_id, block_id, place)
+    id, place, err, how = remembered_id(session_id, block_id, place, restored)
     if how ~= "tab" or adopt(block_id, place.tab, id) then return id, place, err, how end
   end
-  return remembered_id(session_id, block_id, place)
+  return remembered_id(session_id, block_id, place, restored)
 end
 
 local function resolve_remembered(id)
@@ -1562,8 +1635,8 @@ end
 -- the write is of the files only. What remains between that read and the write (resolving
 -- a changed theme, the writer's ps check and write, up to its timeout) is not coordinated
 -- with the actions and has no promised bound.
-local function apply_remembered(session_id, block_id)
-  local id, place, err, how = decide(session_id, block_id)
+local function apply_remembered(session_id, block_id, restored)
+  local id, place, err, how = decide(session_id, block_id, nil, restored)
   if err then return err, how end
   if not id then return nil end
   local theme, rerr = resolve_remembered(id)
@@ -1572,9 +1645,9 @@ local function apply_remembered(session_id, block_id)
   if not path then return pid_or_err, why end
   local place_unknown = place == nil -- the first read did not need it
   local now
-  now, place, err, how = decide(session_id, block_id, place)
+  now, place, err, how = decide(session_id, block_id, place, restored)
   if not err and place_unknown and place ~= nil then -- it asked the server: read the files again without a call
-    now, place, err, how = decide(session_id, block_id, place)
+    now, place, err, how = decide(session_id, block_id, place, restored)
   end
   if err then return err, how end
   if not now then return nil end -- forgotten meanwhile: the pane is left alone
@@ -1693,13 +1766,13 @@ end
 -- unready after the last try, stalled, or whose theme could not be told after the
 -- last try is not done either: during restart recovery that keeps server_instance
 -- unsaved, so the next watcher start tries again.
-local function apply_when_ready(session_id, block_id, left)
-  local err, how = apply_remembered(session_id, block_id)
+local function apply_when_ready(session_id, block_id, left, restored)
+  local err, how = apply_remembered(session_id, block_id, restored)
   local closed = how == "closed"
   local gone = closed or how == "exited"
   if err and not gone then
     if left > 1 and how ~= "stalled" then -- a stalled pane would hold the watcher up on every retry
-      rex.after(READY_WAIT, function() apply_when_ready(session_id, block_id, left - 1) end)
+      rex.after(READY_WAIT, function() apply_when_ready(session_id, block_id, left - 1, restored) end)
       return
     end
     rex.log("warn", "pane-theme: gave up applying to " .. block_id .. ": " .. tostring(err))
@@ -1715,12 +1788,13 @@ local function apply_when_ready(session_id, block_id, left)
 end
 
 -- A block that restart recovery is already done with (in this watcher or an earlier
--- one, for the same server instance) is not applied again.
-local function start_apply(session_id, block_id)
+-- one, for the same server instance) is not applied again. restored: the block was there
+-- before the restart, as far as a listing can tell (see remembered_id).
+local function start_apply(session_id, block_id, restored)
   claimed[block_id] = true
   if recovery and recovery.done[block_id] then return end
   busy = busy + 1
-  apply_when_ready(session_id, block_id, READY_TRIES)
+  apply_when_ready(session_id, block_id, READY_TRIES, restored)
 end
 
 local function mark_new(block_id)
@@ -1757,29 +1831,13 @@ local function classify_new(session_id, block_id, left, queued)
   work_done()
 end
 
--- Themes the terminal blocks of a new or restored session. Its blocks can show up
--- over several listings (a session back from undo announces none of them, and its
--- first block may not be listed yet), so this keeps looking for READY_TRIES times
--- READY_WAIT, theming each new terminal block once. Stops when the session is gone.
-local function theme_new_blocks(session_id, left, queued)
-  local ids, kinds_or_err = terminal_blocks(session_id)
-  for _, id in ipairs(ids or {}) do
-    if mark_new(id) or (queued and not claimed[id]) then start_apply(session_id, id) end
-  end
-  local gone = ids == nil and rpc_gone(kinds_or_err)
-  if left > 1 and not gone then
-    rex.after(READY_WAIT, function() theme_new_blocks(session_id, left - 1, queued) end)
-    return
-  end
-  if ids == nil then poll_failed(session_id, kinds_or_err) end
-  work_done()
-end
-
 -- Keeping tab entries in step: a tab whose one terminal has its own entry holds the same
--- theme, so what a workspace reopened by name brings back is what its panes had. The
--- watcher does this when it starts (which also covers themes chosen before there were tab
--- entries) and when a name changes or a split tab may have become single. Only entries
--- are written, never a pane, and restart recovery does not wait for any of it.
+-- theme, so what a workspace reopened by name brings back is what its panes had. A split
+-- tab has no entry: the names do not say which pane it was for, and the one that is left
+-- when the split closes may be another. The watcher does this when it starts (which also
+-- covers themes chosen before there were tab entries), when a name changes, and when panes
+-- appear or close. Only entries are written, never a pane, and restart recovery does not
+-- wait for any of it.
 
 local SYNC_STEPS = 6 -- file changes one tab may take; two are enough unless actions keep changing it
 
@@ -1801,13 +1859,38 @@ local function sync_tab(block_id, tab)
     if want then
       err, wrote = put_value(path, want), want
     elseif now == wrote then
-      err = drop_value(path)
+      err = take_back(path, wrote)
     else
       break
     end
     if err then break end
   end
   if err then rex.log("warn", "pane-theme: the theme of tab " .. tab.label .. " is not kept in step: " .. err) end
+end
+
+-- Brings the entries of a view's tabs in step. A tab whose name another one has, or one
+-- without a terminal, is left alone.
+local function sync_view(view)
+  for _, tab in ipairs(named_tabs(view)) do
+    if #tab.terminals > 1 then
+      local path = entry_path(STORE_DIR, "tabs", tab)
+      local err = path and drop_value(path)
+      if err then rex.log("warn", "pane-theme: " .. err) end
+    elseif tab.terminals[1] then
+      sync_tab(tab.terminals[1], tab)
+    end
+  end
+end
+
+-- The view of a session for a sync, or nil and an error message.
+local function view_to_sync(session_id)
+  local err = ensure_store()
+  if err then return nil, err end
+  return session_view(session_id)
+end
+
+local function sync_failed(session_id, err)
+  rex.log("warn", "pane-theme: gave up keeping the tab themes of " .. tostring(session_id) .. " in step: " .. err)
 end
 
 -- The last event of a kind for a window or a session (key): an older one that still waits
@@ -1824,8 +1907,7 @@ local function sync_session(session_id, shown, key)
   if key then latest[key] = turn end
   local function try(left)
     if key and latest[key] ~= turn then return end
-    local view, err = nil, ensure_store()
-    if not err then view, err = session_view(session_id) end
+    local view, err = view_to_sync(session_id)
     local ready = view and shown(view)
     if not ready and not rpc_gone(err) and left > 1 then
       rex.after(READY_WAIT, function() try(left - 1) end)
@@ -1833,25 +1915,86 @@ local function sync_session(session_id, shown, key)
     end
     if key and latest[key] == turn then latest[key] = nil end
     if ready then
-      for block_id, tab in pairs(usable_tabs(view)) do sync_tab(block_id, tab) end
+      sync_view(view)
     elseif not rpc_gone(err) then
-      rex.log("warn", "pane-theme: gave up keeping the tab themes of " .. tostring(session_id) .. " in step: "
-        .. (err or "the server's view never showed the change"))
+      sync_failed(session_id, err or "the server's view never showed the change")
     end
   end
   try(READY_TRIES)
 end
 
--- Every session of the start listing that has a terminal with its own entry (the others
--- have nothing to copy, and cost no call).
+-- Panes that appeared or closed, by session: { [block id] = { created, left } }, the last
+-- event of each. A burst (a workspace opened or closed) is one timer and one pass over the
+-- first view that shows every change. Each pane is waited for READY_TRIES times and then
+-- left out: a detached one never shows up, and one that was closed and is back stays.
+local changed_panes = {}
+
+local function sync_panes(session_id)
+  local panes = changed_panes[session_id]
+  local view, err = view_to_sync(session_id)
+  local there, waiting = {}, false
+  for _, w in ipairs(list_of(view and view.windows)) do
+    for _, b in ipairs(window_blocks(w)) do
+      if b.block_id then there[b.block_id] = true end
+    end
+  end
+  for block_id, p in pairs(panes) do
+    p.left = p.left - 1
+    if p.left > 0 and not (view and (there[block_id] == true) == p.created) then waiting = true end
+  end
+  if waiting and not rpc_gone(err) then
+    rex.after(READY_WAIT, function() sync_panes(session_id) end)
+    return
+  end
+  changed_panes[session_id] = nil
+  if view then sync_view(view) elseif not rpc_gone(err) then sync_failed(session_id, tostring(err)) end
+end
+
+-- A pane that appeared can only take an entry away (from a tab it splits), so without any
+-- tab entry it is not worth a call.
+local function pane_changed(session_id, block_id, created)
+  local panes = changed_panes[session_id]
+  if not panes then
+    if created and not has_tabs() then return end
+    panes = {}
+    changed_panes[session_id] = panes
+    rex.after(READY_WAIT, function() sync_panes(session_id) end)
+  end
+  panes[block_id] = { created = created, left = READY_TRIES }
+end
+
+-- Every session of the start listing with a terminal: with any tab entry in the store, a
+-- split tab may have one to lose; without, only a session that has a terminal with its own
+-- entry has something to copy, and the others cost no call.
 local function sync_all(snapshot)
-  local asked = {}
+  local asked, any = {}, has_tabs()
   for _, b in ipairs(snapshot.blocks) do
-    if b.terminal and not asked[b.session_id] and lookup("panes", b.block_id) then
+    if b.terminal and not asked[b.session_id] and (any or lookup("panes", b.block_id)) then
       asked[b.session_id] = true
       sync_session(b.session_id, function() return true end)
     end
   end
+end
+
+-- Themes the terminal blocks of a new or restored session. Its blocks can show up
+-- over several listings (a session back from undo announces none of them, and its
+-- first block may not be listed yet), so this keeps looking for READY_TRIES times
+-- READY_WAIT, theming each new terminal block once. Stops when the session is gone.
+local function theme_new_blocks(session_id, left, queued)
+  local ids, kinds_or_err = terminal_blocks(session_id)
+  for _, id in ipairs(ids or {}) do
+    if mark_new(id) or (queued and not claimed[id]) then
+      start_apply(session_id, id)
+      pane_changed(session_id, id, true) -- a new session's first panes are not announced
+    end
+  end
+  local gone = ids == nil and rpc_gone(kinds_or_err)
+  if left > 1 and not gone then
+    rex.after(READY_WAIT, function() theme_new_blocks(session_id, left - 1, queued) end)
+    return
+  end
+  if ids == nil then poll_failed(session_id, kinds_or_err) end
+  work_done()
 end
 
 -- Lists the server's sessions and blocks and marks every block as seen. Returns
@@ -1900,7 +2043,7 @@ local function sweep_unseen()
     for _, id in ipairs(ids or {}) do
       if mark_new(id) then
         count = count + 1
-        start_apply(s.session_id, id)
+        start_apply(s.session_id, id, true)
       end
     end
   end
@@ -1953,7 +2096,7 @@ local function check_server(snapshot, instance, left)
         skipped = skipped + 1
       elseif b.terminal then
         count = count + 1
-        start_apply(b.session_id, b.block_id)
+        start_apply(b.session_id, b.block_id, true)
       end
     end
     rex.log("info", "pane-theme: the server restarted (instance " .. instance .. "); re-applying remembered themes to "
@@ -2012,6 +2155,7 @@ function M.watch()
   rex.on("block_created", function(ctx, ev)
     if remote_server(ctx) or not ev.block_id then return end
     local function handle(queued)
+      pane_changed(ctx.session_id, ev.block_id, true) -- also one that is known: it may have moved here
       if not is_new(ev.block_id, queued) then return end
       busy = busy + 1
       classify_new(ctx.session_id, ev.block_id, READY_TRIES, queued)
@@ -2029,7 +2173,7 @@ function M.watch()
     end
     if started then handle(false) else pending[#pending + 1] = function() handle(true) end end
   end)
-  -- What can change which names a pane's theme is remembered by (see sync_session).
+  -- What changes the names a pane's theme is remembered by (see sync_session).
   local function on_change(event, watch_for)
     rex.on(event, function(ctx, ev)
       if remote_server(ctx) or not ctx.session_id then return end
@@ -2049,15 +2193,10 @@ function M.watch()
   on_change("session_label_changed", function(ctx, ev)
     return function(view) return named(view.label) == named(ev.label) end, ctx.session_id
   end)
-  on_change("block_closed", function(_, ev)
-    return function(view)
-      for _, w in ipairs(list_of(view.windows)) do
-        for _, b in ipairs(window_blocks(w)) do
-          if b.block_id == ev.block_id then return false end
-        end
-      end
-      return true
-    end, ev.block_id
+  rex.on("block_closed", function(ctx, ev)
+    if remote_server(ctx) or not ctx.session_id or not ev.block_id then return end
+    local function handle() pane_changed(ctx.session_id, ev.block_id, false) end
+    if started then handle() else pending[#pending + 1] = handle end
   end)
   seed_when_attached(READY_TRIES)
 end
@@ -2099,7 +2238,9 @@ function M.setup(opts)
       -- The pane's tab. Asked before anything is saved: a server call can suspend the
       -- action, and none may sit between the pane's save and the tab's.
       local view, verr = session_view(ctx.session_id)
-      local tab = view and usable_tabs(view)[ctx.block_id] or nil
+      local tab, split = nil, nil
+      if view then tab, split = tab_of(view, ctx.block_id) end
+      if split and id ~= "default" then tab = nil end
       if verr then
         notice("cannot read the session's tabs (" .. verr .. "), so " .. (id == "default"
           and "a theme remembered for the pane's tab is not forgotten"
@@ -2157,12 +2298,19 @@ function M.setup(opts)
       if id == nil then return with_warning(nil, mine) end
       local theme, rerr = resolve(id)
       if not theme then fail_with(rerr, mine) end
-      -- The name is read before the panes are listed, so no server call sits between the
-      -- listing and the saves: a pane that shows up during a call is in the listing, and an
-      -- entry the watcher gave it from its tab is forgotten with the others.
+      -- The panes are listed twice. A pane that opens now can still take its tab's old theme
+      -- as its own, so the tabs' themes are forgotten first, and only then are the panes
+      -- listed whose entries go: one that took it is among them. The first listing only
+      -- makes sure that the server answers before anything is changed.
       local label, lerr = session_label(ctx.session_id)
       local res, berr = rex.call("session.list_blocks", { session_id = ctx.session_id })
       if res == nil then fail_with(tostring(berr) .. "; nothing was changed", mine) end
+      local kept = label and forget_tabs(label) -- a failure shows up again in remember_session
+      res, berr = rex.call("session.list_blocks", { session_id = ctx.session_id })
+      if res == nil then
+        fail_with(tostring(berr) .. "; " .. (not label and "nothing was changed"
+          or (kept or "the themes remembered for this session's tabs were forgotten") .. "; nothing else was changed"), mine)
+      end
       local terminals, all = {}, {}
       for _, b in ipairs(res.blocks or {}) do
         if b.block_id then
@@ -2176,8 +2324,9 @@ function M.setup(opts)
       -- The policy is saved (or forgotten) first, so it holds even when a pane fails.
       if lerr then
         notice("cannot read the session's name (" .. lerr .. "), so " .. (id == "default"
-          and "a theme remembered by the name is not forgotten"
-          or "this theme is remembered for this session's id only and will not follow a workspace reopened under its name"))
+          and "a theme remembered by the name, or for its tabs, is not forgotten"
+          or "this theme is remembered for this session's id only and will not follow a workspace reopened under its name,"
+            .. " and themes remembered for its tabs are not forgotten"))
       end
       local persist_err, label_done, label_skipped, id_done, cleared = remember_session(ctx.session_id, label, all, id)
       local want_session = session_before
