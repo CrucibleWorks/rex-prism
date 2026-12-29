@@ -6,7 +6,7 @@
 -- Theme folders are configured in the store's sources.json (below).
 --
 --   Pane: Set Theme...             applies a theme to the focused terminal block,
---                                  and remembers it for that block
+--                                  and remembers it for that block and its tab
 --   Session: Set Theme...          applies a theme to every terminal block in the
 --                                  session, and remembers it for the session
 --   Pane: Add Theme to Favorites   adds the focused pane's current theme to the
@@ -27,9 +27,9 @@
 --
 -- The picker (both Set Theme actions) lists, in this order, each theme once:
 --   1. the current theme, when it is known: subtitle "Current . pane",
---      "Current . session" or "Current . session name", by where the store found
---      it (see Precedence below; Session: Set Theme looks only at the session's id
---      and label). Picking it applies it again. A theme set by hand, outside this
+--      "Current . tab", "Current . session" or "Current . session name", by where the
+--      store found it (see Precedence below; Session: Set Theme looks only at the
+--      session's id and label). Picking it applies it again. A theme set by hand, outside this
 --      module (an escape sequence typed in the pane, another tool), is unknown to
 --      the store: then nothing is marked as current, and Favorites says it can't
 --      tell which theme the pane has.
@@ -54,11 +54,12 @@
 -- is missing, unusable or not a path, a store entry that is empty or cannot be read, a
 -- favorite with no valid time or without its theme, a current theme that is gone, an
 -- entry skipped at import, a legacy file that changed, a store that cannot be used
--- (shown by the picker too), a session name that cannot be read, a picker that
--- failed. An action that is cancelled returns nothing, unless there is a warning. The
--- theme list keeps what building it found, so every action that uses it reports the
--- same. A condition the log has is logged once per process; every action that meets
--- it reports it. The watcher has no result: for it the log is the report.
+-- (shown by the picker too), a session name that cannot be read, a tab whose theme
+-- could not be saved or forgotten, a picker that failed. An action that is cancelled
+-- returns nothing, unless there is a warning. The theme list keeps what building it
+-- found, so every action that uses it reports the same. A condition the log has is logged
+-- once per process; every action that meets it reports it. The watcher has no result: for
+-- it the log is the report.
 --
 -- Store: the folder pane-themes.d in Rex's configuration folder ($XDG_CONFIG_HOME/rex,
 -- else ~/.config/rex), one small file per remembered entry, created on the first
@@ -67,6 +68,7 @@
 --   panes/<key>        block id -> theme id
 --   session-ids/<key>  session id -> theme id
 --   sessions/<key>     session label -> theme id
+--   tabs/<key>/<key>   session label, then tab label -> theme id
 --   favorites/<key>    theme id -> its stamp: the time it was added, or one more than
 --                      the newest stamp when that is not earlier, but never above
 --                      4102444800 (2100-01-01): at that stamp a new favorite ties with
@@ -94,19 +96,29 @@
 -- nothing is written. Every file is optional.
 -- Favorites are listed newest first by their time, ties by key; adding one already
 -- there leaves its file alone, so it keeps its place. A lookup reads its one file;
--- only the favorites (the pickers, Remove Theme from Favorites) list a folder.
--- What is remembered: Pane: Set Theme remembers the block; Session: Set Theme
--- remembers the session by id and, when it has one, by label, and forgets the
--- entries of that session's blocks (it just recolored them). Choosing "default"
--- forgets the entry (for a session: its id, its label and its blocks' entries).
--- Precedence for a pane: its own entry, then its session's id, then its
--- session's label, then nothing.
+-- only the favorites (the pickers, Remove Theme from Favorites) and Session: Set Theme
+-- (one session label's tabs) list a folder.
+-- What is remembered: Pane: Set Theme remembers the block and, when the tab is usable
+-- (below), the tab; Session: Set Theme remembers the session by id and, when it has one,
+-- by label, and forgets the entries of that session's blocks (it just recolored them) and
+-- every tab entry under its label. Choosing "default" forgets the entry (for a block: its
+-- own and its usable tab's; for a session: its id, its label, its label's tabs and its
+-- blocks' entries).
+-- Precedence for a pane: its own entry, then its tab's (a usable one), then its
+-- session's id, then its session's label, then nothing.
+-- Usable tab: the session and the tab both have a label, the tab holds exactly one
+-- terminal block (over all its layers), and no other tab of the session has its label.
+-- Then the two labels say which pane is meant. In any other tab the tab entries are
+-- neither read nor written, so a split tab never spreads one pane's color, and a tab
+-- reopened split takes its session's theme.
 -- Ids and labels: a session id and a block id survive a Rex server restart and
 -- a rename, so those entries follow the session when its label changes. The label
--- entry does not: it
--- is the key rex-workspaces needs, because it opens a NEW session (new id)
--- named after the workspace each time. Sessions that share a label share its
--- theme, and renaming a session does not carry its label entry over.
+-- entries, the session's and the tabs', are the keys rex-workspaces needs, because it
+-- opens a NEW session (new ids) with the workspace's session and tab names each time.
+-- Sessions that share a label share its theme and its tabs' themes. Renaming a session
+-- does not carry its own label entry over; the watcher saves the tab entries again under
+-- a new session or tab name (see Auto-apply) and leaves the old name's, so a new tab
+-- opened under a remembered name gets that theme.
 --
 -- The server's actions and the watcher each read their own environment, so a store chosen
 -- by REX_PANE_THEME_STORE or by an absolute XDG_CONFIG_HOME (other than ~/.config) is
@@ -119,8 +131,11 @@
 -- so a reader sees the old value or the new one, never part of one. Forgetting
 -- removes the file (a missing one is fine). Writers never coordinate: there is no
 -- lock. Two writers on different entries cannot affect each other; on the same
--- entry the later rename wins. Session: Set Theme writes its session entries first,
--- then forgets its blocks' entries, each as its own file operation, in that order,
+-- entry the later rename wins. Pane: Set Theme writes the block's entry, then the tab's;
+-- "default" clears the tab's, the block's, and the tab's again (see remember_pane), and a
+-- tab that fails, or cannot be told, is a warning: the block's entry stands. Session: Set
+-- Theme writes its session entries first, then forgets its label's tab entries, its
+-- blocks' and the tabs' again, each as its own file operation, in that order,
 -- before it colors any pane; a label too long to store is skipped (the id holds the
 -- theme, and the action's result has a warning saying so), and so is one that cannot
 -- be read. Both Set Theme actions then color each pane from its process lookup, which
@@ -153,8 +168,13 @@
 -- (the folder was made without an import): in the result of the first action of an
 -- Rex server process, in the log of the watcher.
 --
--- Auto-apply: a new terminal block in a session whose label is remembered gets
--- that theme. The configuration file is never sent events, so this runs as a
+-- Auto-apply: a new terminal block with a remembered theme (see Precedence) gets
+-- that theme: a tab's when a workspace is opened again, else its session's. A theme that
+-- comes from the tab becomes the block's own entry first, so the pane keeps it when it is
+-- renamed, split or restarted later. The watcher also keeps the tab entries in step: at
+-- its start, and when a tab or a session is renamed or a block is closed, each usable tab
+-- whose block has its own entry gets the same theme. A tab whose block has none is left
+-- alone. The configuration file is never sent events, so this runs as a
 -- separate process. On macOS, a launchd agent keeps one `rex do --all` watcher
 -- (M.watch below) alive:
 --   plist:    ~/Library/LaunchAgents/local.rex.pane-theme-watch.plist
@@ -184,7 +204,10 @@
 -- is stopped (Ctrl-S) blocks every writer once about 1 KB is queued. The watcher
 -- reads a pane's theme again right before it writes (after the process lookup), so
 -- a theme an action set or forgot meanwhile wins (see apply_remembered).
--- Limits: the watcher knows a block by its id, from when it starts. A session
+-- Limits: a tab with several terminals, or with a name another tab of the session has, is
+-- not remembered by name. A session or tab that cannot be read is tried again for about
+-- 5 s, and the block then gets no theme rather than a lower entry's.
+-- The watcher knows a block by its id, from when it starts. A session
 -- that Rex held for undo across a watcher restart and then restored (the server
 -- announces only session_created) is treated as new and gets the remembered
 -- theme once.
@@ -222,8 +245,8 @@
 -- ids, an undone session_destroyed brings the session back with its id, and a
 -- server stop closes every block although the sessions come back with their
 -- ids. An entry of a closed pane costs a small file and is never used.
--- A block you reset with Pane: Set Theme to "default" drops its own entry, so
--- after a server restart it takes its session's theme.
+-- A block you reset with Pane: Set Theme to "default" drops its own entry and its tab's,
+-- so after a server restart it takes its session's theme.
 
 local HOME = os.getenv("HOME") or ""
 local TERMINAL = "com.superlogical.terminal"
@@ -1536,9 +1559,9 @@ end
 -- The second read reuses the place (the session's label, the block's tab) the first one
 -- read; when the first read did not need it and the second does (the entry it found is
 -- gone), it asks the server and then reads the files once more, so the last read before
--- the write is of the files only. What remains between that read and the write (resolving a changed theme, the
--- writer's ps check and write, up to its timeout) is not coordinated with the actions
--- and has no promised bound.
+-- the write is of the files only. What remains between that read and the write (resolving
+-- a changed theme, the writer's ps check and write, up to its timeout) is not coordinated
+-- with the actions and has no promised bound.
 local function apply_remembered(session_id, block_id)
   local id, place, err, how = decide(session_id, block_id)
   if err then return err, how end
