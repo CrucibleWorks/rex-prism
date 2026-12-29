@@ -113,9 +113,10 @@ See the [contribution guide](CONTRIBUTING.md) to report a bug, submit a pull req
 
 - App restarts do not normally clear pane colors. A Rex server restart does; the watcher tries to restore remembered themes. Colors set outside Prism are not tracked.
 - Rex themes supply 16 ANSI colors. Ghostty themes can supply a full palette; their cursor-text color is not applied.
-- A workspace closed and reopened under the same session and tab names, for example with rex-workspaces, gets its pane themes back for tabs with one terminal pane and a name no other tab in the session has. Split tabs and tabs sharing a name reopen in the session theme, if one was saved under the session name, or in default colors.
+- A workspace closed and reopened under the same session and tab names, for example with rex-workspaces, gets its pane themes back for tabs with one terminal pane and a name no other tab in the session has. Split tabs and tabs sharing a name reopen in the session theme, if one was saved under the session name, or in default colors. Floating terminals do not count as panes of a tab.
+- A workspace opened right after a Rex server start, before the watcher runs, opens without its tab themes that time. They stay saved; close and reopen the workspace to get them.
 - Prism keeps the theme of an old tab name. A new tab opened under that name in a session of the same name gets it; choose **Default** in that tab to forget it.
-- Two open sessions with one name share the themes of their tab names. A theme you reset in one can be saved again from the other, and shows up when a workspace of that name is opened later.
+- Two open sessions with one name share the themes of their tab names. A theme you reset in one can be saved again from the other, and shows up when a workspace of that name is opened later. Splitting a tab in one also forgets the theme saved for the other's tab of that name.
 - [How it works](docs/how-it-works.md) covers the store, watcher, installer, and troubleshooting. [Rex notes](docs/rex-notes.md) explains the relevant Rex behavior. See also the [changelog](CHANGELOG.md).
 
 ## License
