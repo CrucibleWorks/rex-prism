@@ -1752,6 +1752,85 @@ local function theme_new_blocks(session_id, left, queued)
   work_done()
 end
 
+-- Keeping tab entries in step: a tab whose one terminal has its own entry holds the same
+-- theme, so what a workspace reopened by name brings back is what its panes had. The
+-- watcher does this when it starts (which also covers themes chosen before there were tab
+-- entries) and when a name changes or a split tab may have become single. Only entries
+-- are written, never a pane, and restart recovery does not wait for any of it.
+
+local SYNC_STEPS = 6 -- file changes one tab may take; two are enough unless actions keep changing it
+
+-- Makes the tab's entry equal to the block's. An action can change both meanwhile, so
+-- after every change the block's entry is read again: a newer choice is copied, and when
+-- the choice was forgotten what was written here is removed, but nothing else. A block
+-- without an entry leaves the tab's alone. An entry that cannot be read or saved is logged,
+-- and the tab is left as it is.
+local function sync_tab(block_id, tab)
+  local pane_path, path = entry_path(STORE_DIR, "panes", block_id), entry_path(STORE_DIR, "tabs", tab)
+  if not pane_path or not path then return end -- a name too long to store
+  local err, wrote
+  for _ = 1, SYNC_STEPS do
+    local want, now
+    want, err = read_entry(pane_path)
+    if err or not (want or wrote) then break end
+    now, err = read_entry(path)
+    if err or now == want then break end
+    if want then
+      err, wrote = put_value(path, want), want
+    elseif now == wrote then
+      err = drop_value(path)
+    else
+      break
+    end
+    if err then break end
+  end
+  if err then rex.log("warn", "pane-theme: the theme of tab " .. tab.label .. " is not kept in step: " .. err) end
+end
+
+-- The last event of a kind for a window or a session (key): an older one that still waits
+-- for the view gives way to it.
+local latest = {}
+
+-- Keeps the tabs of a session in step, from one view of it. An event can come before the
+-- view shows its change (Rex sends a rename before the view changes), so the view is only
+-- used once shown(view) says it does; until then, and while it cannot be read, it is asked
+-- again from a timer, READY_TRIES times. A session that is gone ends it. key: see latest;
+-- nil for a sync no event asked for.
+local function sync_session(session_id, shown, key)
+  local turn = {}
+  if key then latest[key] = turn end
+  local function try(left)
+    if key and latest[key] ~= turn then return end
+    local view, err = nil, ensure_store()
+    if not err then view, err = session_view(session_id) end
+    local ready = view and shown(view)
+    if not ready and not rpc_gone(err) and left > 1 then
+      rex.after(READY_WAIT, function() try(left - 1) end)
+      return
+    end
+    if key and latest[key] == turn then latest[key] = nil end
+    if ready then
+      for block_id, tab in pairs(usable_tabs(view)) do sync_tab(block_id, tab) end
+    elseif not rpc_gone(err) then
+      rex.log("warn", "pane-theme: gave up keeping the tab themes of " .. tostring(session_id) .. " in step: "
+        .. (err or "the server's view never showed the change"))
+    end
+  end
+  try(READY_TRIES)
+end
+
+-- Every session of the start listing that has a terminal with its own entry (the others
+-- have nothing to copy, and cost no call).
+local function sync_all(snapshot)
+  local asked = {}
+  for _, b in ipairs(snapshot.blocks) do
+    if b.terminal and not asked[b.session_id] and lookup("panes", b.block_id) then
+      asked[b.session_id] = true
+      sync_session(b.session_id, function() return true end)
+    end
+  end
+end
+
 -- Lists the server's sessions and blocks and marks every block as seen. Returns
 -- { blocks = { { session_id, block_id, terminal } } }, or nil and an error message.
 local function seed_seen()
@@ -1875,6 +1954,7 @@ local function check_server(snapshot, instance, left)
     end
   end
   start_events()
+  sync_all(snapshot)
   -- Nothing is ever pruned: a block or session missing from this listing is no
   -- proof that it is gone (see "Store entries are never pruned" in the header).
 end
@@ -1925,6 +2005,36 @@ function M.watch()
       theme_new_blocks(session.session_id, READY_TRIES, queued)
     end
     if started then handle(false) else pending[#pending + 1] = function() handle(true) end end
+  end)
+  -- What can change which names a pane's theme is remembered by (see sync_session).
+  local function on_change(event, watch_for)
+    rex.on(event, function(ctx, ev)
+      if remote_server(ctx) or not ctx.session_id then return end
+      local shown, id = watch_for(ctx, ev)
+      local function handle() sync_session(ctx.session_id, shown, event .. " " .. tostring(id)) end
+      if started then handle() else pending[#pending + 1] = handle end
+    end)
+  end
+  on_change("window_label_changed", function(_, ev)
+    return function(view)
+      for _, w in ipairs(list_of(view.windows)) do
+        if list_of(w).window_id == ev.window_id then return named(w.label) == named(ev.label) end
+      end
+      return false
+    end, ev.window_id
+  end)
+  on_change("session_label_changed", function(ctx, ev)
+    return function(view) return named(view.label) == named(ev.label) end, ctx.session_id
+  end)
+  on_change("block_closed", function(_, ev)
+    return function(view)
+      for _, w in ipairs(list_of(view.windows)) do
+        for _, b in ipairs(window_blocks(w)) do
+          if b.block_id == ev.block_id then return false end
+        end
+      end
+      return true
+    end, ev.block_id
   end)
   seed_when_attached(READY_TRIES)
 end

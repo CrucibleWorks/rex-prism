@@ -305,8 +305,8 @@ rex.ui = { pick = function(p) fake.picked = p.items return nil, fake.pick_why en
 
 -- One-shot hooks: on_rename(from, to) is called before a rename and returns true to stay
 -- armed; before_ln and after_ln around an ln; after_remove[path] after an os.remove of it
--- (also of a missing file).
-local hooks = { after_remove = {} }
+-- (also of a missing file); before_open[path] before an io.open of it.
+local hooks = { after_remove = {}, before_open = {} }
 local function run_hook(name)
   local h = hooks[name]
   hooks[name] = nil
@@ -354,6 +354,11 @@ rex.exec = setmetatable({ start = real.exec.start, session = real.exec.session }
   return real.exec(argv, opts)
 end })
 io.open = function(path, mode)
+  local h = type(path) == "string" and hooks.before_open[path]
+  if h then
+    hooks.before_open[path] = nil
+    h()
+  end
   if type(path) == "string" and (fake.fail_open[path] or 0) > 0 then
     fake.fail_open[path] = fake.fail_open[path] - 1
     return nil, path .. ": Permission denied"
@@ -3216,18 +3221,26 @@ cases.tab_detached_pane = function()
   check(shows("c1", RACE_T2), "the detached pane did not get the session's theme")
 end
 
--- An action that runs whole while the watcher makes the tab's theme the pane's own, just
--- before it creates the entry and just after: the action's choice stands, in the store and
--- on the screen.
+-- An action that runs whole while the watcher makes the tab's theme the pane's own: just
+-- before it creates the entry, just after, and while it looks up the pane's process. The
+-- action's choice stands, in the store and on the screen.
 local function adoption_race(action, theme, after)
-  for _, moment in ipairs{ "before_ln", "after_ln" } do
+  for _, moment in ipairs{ "before_ln", "after_ln", "lookup" } do
     real.exec({ "rm", "-rf", DIR })
     fake.writes = {}
     start_watcher({ tabs = { work = { a = T1 } } })
     local fired
-    hooks[moment] = function()
+    local function act()
+      if fired then return end
       fired = true
       set(action, "s2", "c1", theme)
+    end
+    hooks[moment], fake.process.c1 = act, nil
+    if moment == "lookup" then
+      fake.process.c1 = function()
+        act()
+        return { child = { pid = tonumber(pid_for("c1")) } }
+      end
     end
     open_session(tabbed("s2", "work", { "a", "c1" }))
     check(fired, moment .. ": the watcher made no pane entry")
@@ -3254,6 +3267,34 @@ cases.tab_adopt_vs_session = function()
     check(shows("c1", RACE_T2), moment .. ": c1 does not show the session's theme")
     want_tabs("", moment)
   end)
+end
+
+-- The pane's entry is created, never replaced: a pick made just before, whose tab could not
+-- be saved (so the tab still holds the old theme), is not overwritten.
+cases.tab_adopt_creates_only = function()
+  start_watcher({ tabs = { work = { a = T1 } } })
+  hooks.before_ln = function()
+    fake.fail_rename[tab_path("work", "a")] = 1
+    set("pane_theme", "s2", "c1", T2)
+  end
+  open_session(tabbed("s2", "work", { "a", "c1" }))
+  want_tabs("work/a=rex:t1")
+  check(pane_entry("c1") == T2 and shows("c1", RACE_T2), "the pick was overwritten: " .. tostring(pane_entry("c1")))
+end
+
+-- When the tab's entry is gone after the pane's was made, only the watcher's own value is
+-- taken back: a choice saved meanwhile (here one whose tab could not be saved) stays.
+cases.tab_adopt_keeps_other_choice = function()
+  start_watcher({ tabs = { work = { a = T1 } } })
+  hooks.after_ln = function()
+    set("pane_theme", "s2", "c1", "default")
+    real.exec({ "chmod", "555", DIR .. "/tabs/work" })
+    set("pane_theme", "s2", "c1", T2)
+    real.exec({ "chmod", "755", DIR .. "/tabs/work" })
+  end
+  open_session(tabbed("s2", "work", { "a", "c1" }))
+  want_tabs("")
+  check(pane_entry("c1") == T2 and shows("c1", RACE_T2), "the pick was lost: " .. tostring(pane_entry("c1")))
 end
 
 -- Default and Session: Set Theme clear the tab first: a watcher that adopts just after the
@@ -3327,6 +3368,212 @@ cases.tab_recovery_after_adoption = function()
   check(writes_to("c1") == 1 and shows("c1", RACE_T1), "c1 did not get its color back")
   check(shows("c2", RACE_T2), "c2 did not get the session's theme")
   check(read_store().server_instance == "new", "server_instance not saved")
+end
+
+-- Keeping the names in step ----------------------------------------------------------
+
+local function rename_tab(session_id, window_id, label, later)
+  local function apply()
+    for _, w in ipairs(find_session(session_id).windows) do if w.window_id == window_id then w.label = label end end
+  end
+  if later then rex.after(later, apply) else apply() end
+  fake.handlers.window_label_changed({ session_id = session_id }, { window_id = window_id, label = label })
+end
+
+-- Themes picked before this version have no tab entries: the watcher makes them when it
+-- starts, for every session, and paints nothing. A split tab, a tab whose name is not its
+-- own and a pane without an entry get none, and an entry whose pane has none stays.
+cases.tab_sync_start = function()
+  start_watcher({ panes = { b1 = T1, b2 = T2, b3 = T1, b5 = T1, c1 = BIG }, tabs = { work = { a = BIG, none = T2 } } },
+    tabbed("s1", "work", { "a", "b1" }, { "b", "b2" }, { "split", "b3", "b4" }, { "two", "b5" }, { "two", "b6" }, { "none", "b7" }),
+    tabbed("s2", "other", { "a", "c1" }))
+  want_tabs("other/a=ghostty:Big work/a=rex:t1 work/b=rex:t2 work/none=rex:t2")
+  check(#fake.writes == 0, "a pane was painted")
+  local d = read_store().panes
+  check(d.b1 == T1 and d.b2 == T2 and d.b7 == nil, "a pane entry changed")
+end
+
+-- A tab that is renamed is remembered by its new name too, once the server's view shows
+-- it: the event comes first, and the view may still have the old name. The old name's
+-- entry is never pruned.
+cases.tab_sync_rename = function()
+  start_watcher({ panes = { b1 = T1 } }, tabbed("s1", "work", { "a", "b1" }, { "b", "b2" }))
+  rename_tab("s1", "w1", "new", 1)
+  want_tabs("work/a=rex:t1", "before the view shows the name")
+  run_timers(fake.now + 20)
+  want_tabs("work/a=rex:t1 work/new=rex:t1", "after the rename")
+  -- Renamed twice before the view shows either: only the last name is waited for.
+  rename_tab("s1", "w1", "x", 100000)
+  rename_tab("s1", "w1", "y", 1)
+  fake.logs = {}
+  run_timers(fake.now + 20)
+  want_tabs("work/a=rex:t1 work/new=rex:t1 work/y=rex:t1", "after two renames")
+  check(#fake.logs == 0, "a rename that was overtaken was logged: " .. tostring(fake.logs[1]))
+  -- A name the view never shows: given up, with a line in the log and nothing saved.
+  fake.handlers.window_label_changed({ session_id = "s1" }, { window_id = "w1", label = "never" })
+  fake.calls = {}
+  run_timers(fake.now + 60)
+  check(fake.calls["view:s1"] == 19, "the view was asked " .. tostring(fake.calls["view:s1"]) .. " more times, want 19")
+  check(count_logged("s1") == 1, "giving up was logged " .. count_logged("s1") .. " times")
+  want_tabs("work/a=rex:t1 work/new=rex:t1 work/y=rex:t1", "after giving up")
+  -- A second tab of one name makes neither usable; naming it apart brings both back.
+  rename_tab("s1", "w2", "y")
+  set("pane_theme", "s1", "b2", T2)
+  want_tabs("work/a=rex:t1 work/new=rex:t1 work/y=rex:t1", "two tabs named y")
+  rename_tab("s1", "w2", "z")
+  want_tabs("work/a=rex:t1 work/new=rex:t1 work/y=rex:t1 work/z=rex:t2", "after naming it apart")
+end
+
+-- A session that is renamed: all its tabs, under the new name.
+cases.tab_sync_session_rename = function()
+  start_watcher({ panes = { b1 = T1, b2 = T2 } }, tabbed("s1", "work", { "a", "b1" }, { "b", "b2" }))
+  fake.handlers.session_label_changed({ session_id = "s1" }, { label = "play" })
+  run_timers(fake.now + 1)
+  want_tabs("work/a=rex:t1 work/b=rex:t2", "before the view shows the name")
+  fake.sessions[1].label = "play"
+  run_timers(fake.now + 1)
+  want_tabs("play/a=rex:t1 play/b=rex:t2 work/a=rex:t1 work/b=rex:t2", "after the rename")
+end
+
+-- A split tab whose other pane is closed is a tab with one terminal again. The view may
+-- still show the closed pane when the event comes.
+cases.tab_sync_split_closed = function()
+  start_watcher({ panes = { b1 = T1 } }, tabbed("s1", "work", { "a", "b1", "b2" }))
+  want_tabs("", "while split")
+  fake.handlers.block_closed({ session_id = "s1" }, { block_id = "b2" })
+  run_timers(fake.now + 1)
+  want_tabs("", "before the view drops the pane")
+  table.remove(fake.sessions[1].windows[1].layers[1].blocks)
+  run_timers(fake.now + 1)
+  want_tabs("work/a=rex:t1", "after the split was closed")
+  check(#fake.writes == 0, "a pane was painted")
+end
+
+-- An action that runs whole after the watcher read the pane's entry and before it saves it
+-- for the tab: what the action left stands.
+local function sync_race(action, theme, pane, tabs)
+  start_watcher({ panes = { b1 = T1 }, tabs = { work = { b = BIG } } }, tabbed("s1", "work", { "a", "b1" }))
+  local fired
+  hooks.on_rename = function(_, to)
+    if to ~= tab_path("work", "new") then return true end
+    fired = true
+    set(action, "s1", "b1", theme)
+  end
+  rename_tab("s1", "w1", "new")
+  run_timers(fake.now + 20)
+  check(fired, "the watcher did not save the tab's entry")
+  check(pane_entry("b1") == pane, "the pane entry is " .. tostring(pane_entry("b1")))
+  local got = tabs_of(read_store())
+  check(got == tabs, "tabs: " .. got .. ", want " .. tabs)
+end
+cases.tab_sync_vs_pick = function()
+  sync_race("pane_theme", T2, T2, "work/a=rex:t1 work/b=ghostty:Big work/new=rex:t2")
+end
+cases.tab_sync_vs_default = function()
+  sync_race("pane_theme", "default", nil, "work/a=rex:t1 work/b=ghostty:Big")
+end
+cases.tab_sync_vs_session = function() sync_race("session_theme", T2, nil, "") end
+
+-- When the pane's entry is gone after its tab's was made, only the watcher's own value is
+-- removed: what another choice left there meanwhile stays.
+cases.tab_sync_keeps_other_choice = function()
+  start_watcher({ panes = { b1 = T1 }, tabs = { work = { b = BIG } } }, tabbed("s1", "work", { "a", "b1" }))
+  local fired
+  hooks.on_rename = function(_, to)
+    if to ~= tab_path("work", "new") then return true end
+    set("pane_theme", "s1", "b1", "default")
+    hooks.before_open[DIR .. "/panes/b1"] = function()
+      fired = true
+      write(tab_path("work", "new"), T2 .. "\n")
+    end
+  end
+  rename_tab("s1", "w1", "new")
+  check(fired, "the race did not happen")
+  want_tabs("work/a=rex:t1 work/b=ghostty:Big work/new=rex:t2")
+end
+
+-- A watcher that copies the pane's entry to the tab after a forgetting action cleared the
+-- tab, before it clears the pane: the action clears the tab once more.
+cases.tab_forget_clears_tab_last = function()
+  for name, want in pairs({ pane_theme = "default", session_theme = T2 }) do
+    real.exec({ "rm", "-rf", DIR })
+    start_watcher({ panes = { b1 = T1 } }, tabbed("s1", "work", { "a", "b1" }))
+    local fired
+    hooks.after_remove[tab_path("work", "a")] = function()
+      fired = true
+      rename_tab("s1", "w1", "a") -- a sync that runs whole
+      want_tabs("work/a=rex:t1", name .. ": the sync")
+    end
+    set(name, "s1", "b1", want)
+    check(fired and pane_entry("b1") == nil, name .. ": the race did not happen")
+    want_tabs("", name)
+  end
+end
+
+-- A pane entry that cannot be read, or a tab entry that cannot be saved: logged, the tab's
+-- entry stays as it is, and the other tabs are kept in step.
+cases.tab_sync_unreadable = function()
+  start_watcher({ panes = { b1 = T1, b2 = T2 }, tabs = { work = { a = T1, b = T2 } } }, tabbed("s1", "work", { "a", "b1" }, { "b", "b2" }))
+  write(tab_path("work", "a"), BIG .. "\n")
+  write(tab_path("work", "b"), BIG .. "\n")
+  fake.fail_open[DIR .. "/panes/b1"] = 1
+  fake.logs = {}
+  rename_tab("s1", "w1", "a")
+  want_tabs("work/a=ghostty:Big work/b=rex:t2", "an unreadable pane entry")
+  check(count_logged("/panes/b1") == 1, "the unreadable entry was not logged")
+  fake.fail_rename[tab_path("work", "a")] = 1
+  rename_tab("s1", "w1", "a")
+  want_tabs("work/a=ghostty:Big work/b=rex:t2", "a tab entry that cannot be saved")
+  check(count_logged("Operation not permitted") == 1, "the failed save was not logged")
+end
+
+-- A view that fails is asked again for about 5 s, then logged; a session that is gone ends
+-- it silently. Neither holds a restart recovery back.
+cases.tab_sync_view_failure = function()
+  start_watcher({ server_instance = "old", panes = { b1 = T1 } }, tabbed("s1", "work", { "a", "b1" }))
+  check(writes_to("b1") == 1, "b1 was not recovered") -- its own entry: no view needed
+  fake.fail_view.s1 = 3
+  rename_tab("s1", "w1", "new")
+  run_timers(fake.now + 0.5)
+  want_tabs("work/a=rex:t1", "while the view fails")
+  run_timers(fake.now + 1)
+  want_tabs("work/a=rex:t1 work/new=rex:t1", "after the view worked")
+  fake.fail_view.s1 = 100000
+  rename_tab("s1", "w1", "never")
+  run_timers(fake.now + 60)
+  check(100000 - fake.fail_view.s1 == 20, "the view was tried " .. (100000 - fake.fail_view.s1) .. " times, want 20")
+  check(count_logged("fake view failure") == 1, "the failure was logged " .. count_logged("fake view failure") .. " times")
+  check(read_store().server_instance == "inst-1", "a failed sync kept the restart recovery open")
+  fake.fail_view.s1, fake.logs, fake.calls = 0, {}, {}
+  fake.sessions = {}
+  fake.handlers.block_closed({ session_id = "s1" }, { block_id = "b1" })
+  run_timers(fake.now + 60)
+  check(fake.calls["view:s1"] == 1 and #fake.logs == 0, "a closed session was asked again, or logged")
+end
+
+-- Events of a session on another server are not this watcher's.
+cases.tab_sync_remote = function()
+  start_watcher({ panes = { b1 = T1 } }, tabbed("s1", "work", { "a", "b1" }))
+  os.remove(tab_path("work", "a"))
+  local ctx = { server = "mac2", session_id = "s1" }
+  fake.handlers.window_label_changed(ctx, { window_id = "w1", label = "a" })
+  fake.handlers.session_label_changed(ctx, { label = "work" })
+  fake.handlers.block_closed(ctx, { block_id = "b9" })
+  run_timers(fake.now + 20)
+  check(fake.calls["view:s1"] == nil, "a session of another server was looked up")
+  want_tabs("")
+end
+
+-- An event that arrives while the watcher is starting is handled once it has started.
+cases.tab_sync_queued = function()
+  fake.on_status = function()
+    fake.on_status = nil
+    rename_tab("s1", "w1", "new", 0.5)
+    check(fake.calls["view:s1"] == nil, "the event was handled before the start was over")
+  end
+  start_watcher({ panes = { b1 = T1 } }, tabbed("s1", "work", { "a", "b1" }))
+  run_timers(fake.now + 5)
+  want_tabs("work/a=rex:t1 work/new=rex:t1")
 end
 
 local run = cases[CASE]
