@@ -27,6 +27,8 @@ Quitting the app does not stop the server. Stopping the server ends running sess
 
 A session label can change while the ID stays the same. Workspace tools that reopen by name can create a fresh session ID, so the saved label, not the old ID, can carry over the session theme. Renaming a session does not move the saved label entry.
 
+`session.view` returns the session label and its windows, each with a label and layers of blocks. A layer has a `kind`; a `floating` one lies over the tab, as the rex-workspaces window does, and Prism does not count its panes as the tab's. The view holds only blocks in a window; `session.list_blocks` also lists detached ones. In Rex 1.0.1 and the 1.1 preview, `window_label_changed` and `session_label_changed` arrive before `session_view_changed` for the same change, so a view read in the handler can still have the old name. Prism reads it again until it shows the new one.
+
 ## Why Prism uses OSC
 
 The `com.superlogical.terminal.set_theme` API can change server terminal state without a visible color change in the Mac app. This was also observed after taking ownership of the block with `session.own_block`. The Mac app does render OSC color sequences sent as terminal output, so Prism writes those to the pane's tty. See [How it works](how-it-works.md#terminal-colors).

@@ -30,7 +30,7 @@ Read [Rex notes](docs/rex-notes.md) before changing `lua/pane-theme.lua`. The mo
 - `setup()` registers five actions on config load. Forward remote actions to the owning server before looking up a process or tty. A forwarded picker can outlast the 10-second reply deadline; a timeout does not tell you whether the action ran.
 - `watch()` runs under `rex --autostart=false do --all`: config Lua does not receive the events needed for inheritance and recovery. macOS uses launchd; the [experimental FreeBSD profile](freebsd/README.md) uses a separate service.
 
-Both processes must select the same store. Precedence is pane ID, session ID, then session label. A session change clears pane overrides. Default forgets a choice; a reset pane can inherit again. Writes are atomic per entry, not per session. Don't prune on close events or partial listings: Rex can restore IDs.
+Both processes must select the same store. Precedence is pane ID, tab (session label and tab label), session ID, then session label. A tab entry counts only for a tab with one terminal and a name no other tab in the session has, and never for panes brought back by a server restart. Floating terminals have no tab and do not split one. A session change clears pane overrides and the tab entries under its label. Default forgets a choice; a reset pane can inherit again. Writes are atomic per entry, not per session. Don't prune on close events or partial listings: Rex can restore IDs.
 
 Prism sends OSC color sequences to a verified tty because the server theme API did not visibly change colors in the Mac app. Preserve the target and saved-choice rechecks around process lookup. The picker shows a remembered choice, not colors read back from the terminal.
 

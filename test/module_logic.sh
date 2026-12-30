@@ -34,7 +34,19 @@ CASES="no_prune_partial_listing no_prune_empty_listing block_created_list_error 
          migrate_killed case_distinct long_label value_bytes favorites_clock stale_cleanup stale_cleanup_newline favorites_overflow favorites_bound migrated_stamp_bound legacy_no_copy two_writers cache_store_repaired warnings_on_action_failure apply_short_lived_foreground apply_program_exited store_path args_nil \
          store_notice_selection store_notice_relative store_notice_pair store_notice_watch_once store_notice_results session_no_terminals \
          cache_follows_sources sources_warning sources_problems store_warnings pick_failure empty_entry_logged_once session_label_unread notices_interleaved remote_handoff remote_handoff_fails watch_restart \
-         watch_restart_freebsd watch_restart_freebsd_launch_failure watch_restart_freebsd_exit_failure watch_restart_freebsd_forward"
+         watch_restart_freebsd watch_restart_freebsd_launch_failure watch_restart_freebsd_exit_failure watch_restart_freebsd_forward \
+         tab_save_forget tab_not_usable tab_other_block tab_key_encoding tab_view_failure tab_save_failure tab_saves_together \
+         tab_session_clears tab_session_clear_failure tab_session_new_pane tab_picker \
+         tab_reopen tab_precedence tab_split_no_spread tab_watcher_view_failure tab_detached_pane \
+         tab_adopt_vs_pick tab_adopt_vs_default tab_adopt_vs_session tab_adopt_creates_only tab_adopt_keeps_other_choice tab_forget_clears_tab_first tab_adopt_failure \
+         tab_label_after_lookup tab_recovery_after_adoption \
+         tab_sync_start tab_sync_rename tab_sync_session_rename tab_sync_split_closed tab_sync_vs_pick tab_sync_vs_default \
+         tab_sync_vs_session tab_sync_keeps_other_choice tab_forget_clears_tab_last tab_sync_unreadable tab_sync_view_failure tab_sync_remote tab_sync_queued \
+         tab_split_forgets tab_split_default tab_split_default_alone tab_split_colored_closed tab_split_reopened \
+         tab_restart_same_name tab_restart_old_name tab_restart_unread_name tab_restart_late \
+         tab_take_back_pane tab_take_back_tab tab_adopt_changed tab_session_late_pane tab_session_listing_fails \
+         tab_pane_events_storm tab_pane_events_last_wins tab_pane_events_detached \
+         tab_split_detached_delays tab_float_save_close tab_float_usable tab_float_split tab_restart_queued"
 if [ "${1:-}" = --list-cases ]; then
   set -f
   # shellcheck disable=SC2086  # split the list into case names, without globbing

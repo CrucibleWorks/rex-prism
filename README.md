@@ -58,13 +58,13 @@ Open the Rex command palette and choose an action:
 
 | Action | ID | What it does |
 | --- | --- | --- |
-| Pane: Set Theme… | `pane_theme` | Sets and remembers a theme for the focused pane. |
-| Session: Set Theme… | `session_theme` | Sets a theme for the session, clears its pane overrides, and lets new panes inherit it. |
+| Pane: Set Theme… | `pane_theme` | Sets and remembers a theme for the focused pane, and for its tab's name when the tab has one terminal pane and no other tab in the session has that name. |
+| Session: Set Theme… | `session_theme` | Sets a theme for the session, clears its pane and tab themes, and lets new panes inherit it. |
 | Pane: Add Theme to Favorites | `pane_theme_favorite` | Adds the pane's current known theme to the favorites near the top of the picker. |
 | Pane: Remove Theme from Favorites… | `pane_theme_unfavorite` | Removes a favorite without changing any pane colors. |
 | Pane Theme: Restart Auto-Apply | `pane_theme_watch_restart` | Restarts the watcher, not the Rex server. |
 
-Reopen the pane picker to see an available saved theme at the top: **Current · pane** for a pane override, **Current · session** for a match by session ID, or **Current · session name** for a match by name. The label shows what Prism remembers, not colors detected in the terminal.
+Reopen the pane picker to see an available saved theme at the top: **Current · pane** for a pane override, **Current · tab** for a match by tab name, **Current · session** for a match by session ID, or **Current · session name** for a match by name. The label shows what Prism remembers, not colors detected in the terminal.
 
 Choose **Default** to reset colors and forget the choice at that scope. A pane reset does not remove the session theme; the pane can inherit it again later. To clear the session theme and its pane overrides together, choose **Default** in the session action. Check the action result if a choice could not be saved or applied.
 
@@ -113,7 +113,10 @@ See the [contribution guide](CONTRIBUTING.md) to report a bug, submit a pull req
 
 - App restarts do not normally clear pane colors. A Rex server restart does; the watcher tries to restore remembered themes. Colors set outside Prism are not tracked.
 - Rex themes supply 16 ANSI colors. Ghostty themes can supply a full palette; their cursor-text color is not applied.
-- A pane override follows its pane ID, not a workspace reopened into a new pane. A session theme can carry across if the same session label was saved.
+- A workspace closed and reopened under the same session and tab names, for example with rex-workspaces, gets its pane themes back for tabs with one terminal pane and a name no other tab in the session has. Split tabs and tabs sharing a name reopen in the session theme, if one was saved under the session name, or in default colors. Floating terminals do not count as panes of a tab.
+- A workspace opened right after a Rex server start, before the watcher runs, opens without its tab themes that time. They stay saved unless you split the tab; close and reopen the workspace to get them.
+- Prism keeps the theme of an old tab name. A new tab opened under that name in a session of the same name gets it; choose **Default** in that tab to forget it.
+- Two open sessions with one name share the themes of their tab names. A theme you reset in one can be saved again from the other, and shows up when a workspace of that name is opened later. Splitting a tab in one also forgets the theme saved for the other's tab of that name.
 - [How it works](docs/how-it-works.md) covers the store, watcher, installer, and troubleshooting. [Rex notes](docs/rex-notes.md) explains the relevant Rex behavior. See also the [changelog](CHANGELOG.md).
 
 ## License
